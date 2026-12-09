@@ -119,6 +119,16 @@ pub struct App {
     at_bottom: bool,
     /// (chat, content height) of the conversation last frame.
     last_content: (String, f32),
+    /// The message at the top of the conversation view and its height in the content
+    /// (chat, message id, y). When things above it change height (older messages, photos
+    /// loading, history sync), the view is moved by the same amount so it doesn't slide.
+    anchor: Option<(String, String, f32)>,
+    /// A scroll offset to apply on the next pass (set together with a discarded pass).
+    scroll_to: Option<f32>,
+    /// Height of the conversation view last frame (to scroll exactly to the bottom).
+    last_view_h: f32,
+    /// A message to bring into view (reply quote or search result clicked).
+    jump: Option<String>,
     drafts: HashMap<String, String>,
     reply_to: Option<(String, String)>,
     editing: Option<(String, String)>,
@@ -139,6 +149,8 @@ pub struct App {
     /// Sections of the sticker picker, built when it opens.
     sticker_list: Option<Vec<(&'static str, Vec<StickerRef>)>>,
     sticker_fetching: HashSet<String>,
+    /// Sticker hash → the messages it appears in (time, chat, index), rebuilt every 30 s.
+    sticker_index: Option<(Instant, HashMap<String, Vec<(i64, String, usize)>>)>,
     pal: Pal,
     groups_fetched: bool,
     pending_sends: HashSet<String>,
@@ -363,6 +375,10 @@ impl App {
             hidden_view: false,
             at_bottom: true,
             last_content: (String::new(), 0.0),
+            anchor: None,
+            scroll_to: None,
+            last_view_h: 0.0,
+            jump: None,
             drafts: HashMap::new(),
             reply_to: None,
             editing: None,
@@ -376,10 +392,11 @@ impl App {
             stick_bottom: true,
             shown: 120,
             typing_sent: None,
-            emoji_open: demo && std::env::args().any(|a| a == "--stickers"),
-            sticker_tab: demo && std::env::args().any(|a| a == "--stickers"),
+            emoji_open: std::env::args().any(|a| a == "--stickers"),
+            sticker_tab: std::env::args().any(|a| a == "--stickers"),
             sticker_list: None,
             sticker_fetching: HashSet::new(),
+            sticker_index: None,
             pal: theme::pal(true),
             groups_fetched: false,
             pending_sends: HashSet::new(),
@@ -454,6 +471,8 @@ impl App {
             Net::QrExpired => self.phase = Phase::Expired,
             Net::Connected => {
                 self.connected = true;
+                // stickers that failed last time get another try on each connection
+                self.sticker_fetching.clear();
                 self.offline_since = None;
                 if !matches!(self.phase, Phase::Ready) {
                     self.phase = Phase::Ready;
@@ -744,6 +763,10 @@ impl App {
                 // never yank the view while older history is arriving
                 if new && is_open && live && (self.at_bottom || !notify) {
                     self.stick_bottom = true;
+                } else if new && is_open {
+                    // keep the oldest shown message in the list instead of dropping it
+                    // from the top while you're reading further up
+                    self.shown += 1;
                 }
             }
             Item::React { target, who, emoji } => {
@@ -1031,7 +1054,8 @@ impl App {
                     if let Some(i) = ch.find(&id) {
                         let need = ch.messages.len() - i;
                         self.shown = self.shown.max(need + 10);
-                        self.highlight = Some((id, Instant::now()));
+                        self.highlight = Some((id.clone(), Instant::now()));
+                        self.jump = Some(id);
                         self.stick_bottom = false;
                     }
                 }
@@ -1125,12 +1149,44 @@ impl App {
             self.thumbs.insert(key, t.clone());
             return t;
         }
-        if !proto.is_empty() && self.connected && self.sticker_fetching.insert(hash.to_string()) {
+        if self.connected && self.conn.is_some() && self.sticker_fetching.insert(hash.to_string()) {
+            let sources = self.sticker_sources(hash, proto);
             if let Some(c) = &self.conn {
-                c.fetch_sticker(hash.to_string(), proto.to_vec());
+                c.fetch_sticker(hash.to_string(), sources);
             }
         }
         None
+    }
+
+    /// Every known copy of a sticker: the given one, then the messages it was sent in
+    /// (newest first; their message lets the phone re-upload an expired sticker). Favorites
+    /// synced from the phone often have no download link at all, so these matter.
+    fn sticker_sources(&mut self, hash: &str, proto: &[u8]) -> Vec<crate::net::StickerSource> {
+        let stale = self.sticker_index.as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(30));
+        if stale {
+            let mut idx: HashMap<String, Vec<(i64, String, usize)>> = HashMap::new();
+            for (cid, c) in &self.store.chats {
+                for (i, m) in c.messages.iter().enumerate().filter(|(_, m)| m.kind == Kind::Sticker) {
+                    if let Some(md) = m.media.as_ref().filter(|md| !md.hash.is_empty()) {
+                        idx.entry(md.hash.clone()).or_default().push((m.ts, cid.clone(), i));
+                    }
+                }
+            }
+            self.sticker_index = Some((Instant::now(), idx));
+        }
+        let mut out = vec![];
+        if !proto.is_empty() {
+            out.push(crate::net::StickerSource { proto: proto.to_vec(), origin: None });
+        }
+        if let Some(mut hits) = self.sticker_index.as_ref().and_then(|(_, i)| i.get(hash)).cloned() {
+            hits.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, cid, i) in hits.into_iter().take(4) {
+                let Some(m) = self.store.chats.get(&cid).and_then(|c| c.messages.get(i)) else { continue };
+                let Some(md) = m.media.as_ref().filter(|md| md.hash == hash && !md.proto.is_empty()) else { continue };
+                out.push(crate::net::StickerSource { proto: md.proto.clone(), origin: Some((cid.clone(), m.id.clone(), m.sender.clone(), m.from_me)) });
+            }
+        }
+        out
     }
 
     fn build_sticker_list(&self) -> Vec<(&'static str, Vec<StickerRef>)> {
@@ -2002,12 +2058,24 @@ impl App {
         let width = ui.available_width();
         let maxw = ((width - 120.0) * 0.72).clamp(220.0, 640.0);
         let stick = std::mem::replace(&mut self.stick_bottom, false);
-        let mut sa = egui::ScrollArea::vertical().id_salt(("msgs", id)).auto_shrink([false, false]).stick_to_bottom(true);
+        let pending = self.scroll_to.take();
+        // (egui's stick-to-bottom would override an offset we set, e.g. a jump up from the bottom)
+        let mut sa = egui::ScrollArea::vertical().id_salt(("msgs", id)).auto_shrink([false, false]).stick_to_bottom(pending.is_none() || stick);
         if stick {
-            sa = sa.vertical_scroll_offset(1.0e7);
+            // Exactly the bottom as of last frame, never past it: an offset past the end makes
+            // egui's overscroll spring build up an enormous momentum, which later flings the
+            // chat far up the moment it stops following the bottom. If the content grew since,
+            // the height check below runs this pass again with the new height.
+            let bottom = if self.last_content.0 == id { (self.last_content.1 - self.last_view_h).max(0.0) } else { 0.0 };
+            sa = sa.vertical_scroll_offset(bottom);
+        } else if let Some(y) = pending {
+            sa = sa.vertical_scroll_offset(y);
         }
+        // where each message is in the content: (id, top, height)
+        let mut ys: Vec<(String, f32, f32)> = Vec::new();
         let highlight = self.highlight.clone().filter(|(_, t)| t.elapsed() < Duration::from_millis(1800));
         let out = sa.show(ui, |ui| {
+            let top = ui.cursor().top();
             ui.add_space(10.0);
             if start > 0 {
                 ui.vertical_centered(|ui| {
@@ -2051,7 +2119,9 @@ impl App {
                     ui.add_space(6.0);
                 }
                 let hl = highlight.as_ref().is_some_and(|(h, _)| *h == m.id);
+                let y = ui.cursor().top() - top;
                 self.bubble(ui, id, &m, is_group, first, maxw, hl, actions);
+                ys.push((m.id.clone(), y, ui.cursor().top() - top - y));
                 ui.add_space(2.0);
             }
             ui.add_space(12.0);
@@ -2068,6 +2138,34 @@ impl App {
             self.stick_bottom |= stick; // the next pass must scroll too
         }
         self.last_content = (id.to_string(), h);
+
+        // keep what you're reading in place, or bring a jumped-to message into view
+        let offset = out.state.offset().y;
+        let view_h = out.inner_rect.height();
+        self.last_view_h = view_h;
+        let max_off = (h - view_h).max(0.0);
+        let mut fix = None;
+        if let Some(j) = self.jump.take() {
+            if let Some((_, y, mh)) = ys.iter().find(|(m, ..)| *m == j) {
+                fix = Some((y + mh / 2.0 - view_h / 2.0).clamp(0.0, max_off));
+            }
+        } else if !stick && !self.at_bottom {
+            if let Some((_, _, old)) = self.anchor.as_ref().filter(|(c, ..)| c == id) {
+                let mid = &self.anchor.as_ref().unwrap().1;
+                if let Some((_, y, _)) = ys.iter().find(|(m, ..)| m == mid) {
+                    if (y - old).abs() > 0.5 {
+                        fix = Some((offset + y - old).clamp(0.0, max_off));
+                    }
+                }
+            }
+        }
+        let shown_at = fix.unwrap_or(offset);
+        if let Some(v) = fix {
+            self.scroll_to = Some(v);
+            ui.ctx().request_discard("keep the reading position");
+        }
+        self.anchor = ys.iter().find(|(_, y, mh)| y + mh > shown_at).map(|(m, y, _)| (id.to_string(), m.clone(), *y));
+        let at_bottom = if fix.is_some() { shown_at + view_h >= h - 40.0 } else { at_bottom };
         self.at_bottom = at_bottom;
         if !at_bottom {
             let c = pos2(out.inner_rect.right() - 36.0, out.inner_rect.bottom() - 30.0);
@@ -2882,6 +2980,19 @@ impl crate::backend::App for App {
                 self.demo_live = Some((Instant::now(), n + 1));
                 for e in crate::demo::live_event(n) {
                     self.handle(ctx, e);
+                }
+                // `--history`: older messages keep arriving above, like a history sync
+                if std::env::args().any(|a| a == "--history") {
+                    self.handle(ctx, crate::demo::old_event(n));
+                }
+                // `--jump <text>`: after a few seconds, jump to the message containing it
+                if n == 8 {
+                    if let Some(q) = std::env::args().skip_while(|a| a != "--jump").nth(1) {
+                        let hit = self.open.as_ref().and_then(|c| self.store.chats.get(c)).and_then(|c| c.messages.iter().find(|m| m.text.contains(&q)).map(|m| m.id.clone()));
+                        if let Some(mid) = hit {
+                            self.run(ctx, Action::JumpTo(mid));
+                        }
+                    }
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(100));

@@ -66,7 +66,7 @@ Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/
 
 `build.ps1` needs Rust and the MSVC C++ build tools. `rust-toolchain.toml` pins the MSVC toolchain, because the protocol library's crypto doesn't build with the GNU one.
 
-Other flags: `--open <name>` opens a chat at startup, and `--theme light|dark|system` overrides the theme for one run. `--demo --live` sends made-up messages every 0.7 s, for testing.
+Other flags: `--open <name>` opens a chat at startup, and `--theme light|dark|system` overrides the theme for one run. `--demo --live` sends made-up messages every 0.7 s, for testing; add `--history` to also get older messages arriving above, and `--jump <text>` to jump to a message after a few seconds.
 
 ## Your data
 

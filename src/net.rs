@@ -334,7 +334,10 @@ impl Conn {
     }
 
     /// Downloads a sticker into the local sticker cache (a few at a time).
-    pub fn fetch_sticker(&self, hash: String, proto: Vec<u8>) {
+    /// Downloads a sticker into the sticker cache, trying each known copy of it in turn.
+    /// A copy whose download link has expired is re-uploaded by the phone first (like
+    /// "Download again" in WhatsApp Web), which needs the message it came in.
+    pub fn fetch_sticker(&self, hash: String, sources: Vec<StickerSource>) {
         static LIMIT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
@@ -342,17 +345,22 @@ impl Conn {
         let limit = LIMIT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))).clone();
         self.rt.spawn(async move {
             let _permit = limit.acquire().await;
-            let r: Result<(), String> = async {
-                let m = wa::Message::decode_from_slice(&proto).map_err(|e| e.to_string())?;
-                let s = m.get_base_message().sticker_message.as_option().ok_or("not a sticker")?.clone();
-                let bytes = client.download(&s, DownloadLimits::default()).await.map_err(|e| e.to_string())?;
-                std::fs::write(crate::media::sticker_path(&hash), bytes).map_err(|e| e.to_string())
+            let mut err = String::from("no copy of it to download");
+            let mut ok = false;
+            for src in sources {
+                let r = fetch_one(&client, &src).await;
+                match r {
+                    Ok(bytes) => {
+                        ok = std::fs::write(crate::media::sticker_path(&hash), bytes).is_ok();
+                        break;
+                    }
+                    Err(e) => err = e,
+                }
             }
-            .await;
-            if let Err(e) = &r {
-                log::warn!("sticker {hash}: {e}");
+            if !ok {
+                log::warn!("sticker {hash}: {err}");
             }
-            let _ = tx.send(Net::StickerFile { hash, ok: r.is_ok() });
+            let _ = tx.send(Net::StickerFile { hash, ok });
             wake();
         });
     }
@@ -871,6 +879,91 @@ fn ctx_quote(ctx: Option<&wa::ContextInfo>) -> (Option<Quote>, bool) {
         Quote { id: id.clone(), sender: c.participant.clone().unwrap_or_default(), text }
     });
     (quote, forwarded)
+}
+
+
+/// One known copy of a sticker: its message proto, and the message it came in
+/// (chat, id, sender, from me) when there is one.
+#[derive(Clone)]
+pub struct StickerSource {
+    pub proto: Vec<u8>,
+    pub origin: Option<(String, String, String, bool)>,
+}
+
+/// An error with all its causes, "a: b: c".
+fn err_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        s += &format!(": {c}");
+        cur = c.source();
+    }
+    s
+}
+
+/// Downloads the encrypted file (checked against its encrypted hash) and decrypts it,
+/// checking only the media key's MAC, not the plaintext hash.
+async fn keyed_only(client: &Arc<Client>, path: &str, key: &[u8; 32], enc_sha: Option<&[u8]>, len: u64) -> Option<Vec<u8>> {
+    use whatsapp_rust::wacore::download::MediaDecryptStream;
+    let enc_sha = enc_sha.filter(|h| h.len() == 32)?;
+    // "plaintext" here means: no decryption, and the hash is checked on the downloaded bytes
+    let raw = whatsapp_rust::download::DownloadParams::plaintext(path, enc_sha, len, MediaType::Sticker).ok()?;
+    let enc = client.download(&raw, DownloadLimits::default()).await.ok()?;
+    let mut dec = MediaDecryptStream::new(key, MediaType::Sticker, false, false).ok()?;
+    let mut out = Vec::with_capacity(enc.len());
+    dec.push(&enc, &mut out).ok()?;
+    dec.finish(None, None, &mut out).ok()?;
+    Some(out)
+}
+
+async fn fetch_one(client: &Arc<Client>, src: &StickerSource) -> Result<Vec<u8>, String> {
+    let m = wa::Message::decode_from_slice(&src.proto).map_err(|e| e.to_string())?;
+    let s = m.get_base_message().sticker_message.as_option().ok_or("not a sticker")?.clone();
+    let key: [u8; 32] = s.media_key.clone().unwrap_or_default().try_into().map_err(|_| "no media key".to_string())?;
+    let sha = s.file_sha256.clone().unwrap_or_default();
+    // the same file, checked by its key and content hash only: the encrypted-file hash
+    // doesn't hold for re-uploaded copies (and some synced favorites)
+    let relaxed = |path: &str| whatsapp_rust::download::DownloadParams::reupload(path, &key, &sha, s.file_length.unwrap_or(0), MediaType::Sticker);
+    let first = match s.direct_path.as_deref().filter(|p| !p.is_empty()) {
+        Some(path) => match client.download(&s, DownloadLimits::default()).await {
+            Ok(b) => return Ok(b),
+            Err(e) => {
+                let e = err_chain(&e);
+                if e.contains("mismatch for decrypted") {
+                    // Decrypts and passes the key check but isn't byte-for-byte the file the
+                    // phone described (favorites synced from the phone, apparently re-encoded).
+                    // The key check alone proves it's the real sticker.
+                    if let Some(b) = keyed_only(client, path, &key, s.file_enc_sha256.as_deref(), s.file_length.unwrap_or(0)).await {
+                        return Ok(b);
+                    }
+                } else if e.contains("mismatch for encrypted") {
+                    if let Ok(p) = relaxed(path) {
+                        if let Ok(b) = client.download(&p, DownloadLimits::default()).await {
+                            return Ok(b);
+                        }
+                    }
+                }
+                e
+            }
+        },
+        None => "no download link".to_string(),
+    };
+    // expired (or never had a link): ask the phone to upload it again
+    let Some((chat, id, sender, from_me)) = &src.origin else { return Err(first) };
+    let chat_jid = chat.parse::<Jid>().map_err(|e| e.to_string())?;
+    let sender_jid = sender.parse::<Jid>().ok();
+    let mid = MessageId::try_from(id.as_str()).map_err(|e| e.to_string())?;
+    let target = MessageRef::new(&chat_jid, mid, sender_jid.as_ref(), *from_me).map_err(|e| e.to_string())?;
+    let req = whatsapp_rust::MediaReuploadRequest { target, media_key: &key };
+    match client.media_reupload().request(&req).await {
+        Ok(whatsapp_rust::MediaRetryResult::Success { direct_path, .. }) => {
+            let p = relaxed(&direct_path).map_err(|e| e.to_string())?;
+            client.download(&p, DownloadLimits::default()).await.map_err(|e| format!("{first}; after re-upload: {}", err_chain(&e)))
+        }
+        Ok(whatsapp_rust::MediaRetryResult::NotFound) => Err(format!("{first}; the phone no longer has it")),
+        Ok(_) => Err(format!("{first}; the phone couldn't re-upload it")),
+        Err(e) => Err(format!("{first}; re-upload: {e}")),
+    }
 }
 
 fn hex(b: &[u8]) -> String {

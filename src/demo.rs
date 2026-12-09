@@ -176,6 +176,21 @@ pub fn live_event(n: u32) -> Vec<crate::net::Net> {
     }
 }
 
+/// `--demo --live --history`: an older message for Dana's chat, as a history sync would add.
+pub fn old_event(n: u32) -> crate::net::Net {
+    let dana = "972501111111@s.whatsapp.net".to_string();
+    let m = Msg {
+        id: format!("OLD{n:05}"),
+        sender: dana.clone(),
+        ts: chrono::Utc::now().timestamp() - 40 * 86400 - n as i64 * 3600,
+        text: format!("older message {n}
+from a history sync"),
+        status: Status::Read,
+        ..Default::default()
+    };
+    crate::net::Net::Items { items: vec![(dana, crate::net::Item::New(m))], live: false }
+}
+
 /// Made-up sticker art for `--demo`: a round face in a color picked by the hash.
 pub fn sticker_image(hash: &str) -> Option<egui::ColorImage> {
     let n: usize = hash.trim_start_matches("demo-").parse().ok()?;
