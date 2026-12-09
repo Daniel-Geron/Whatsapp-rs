@@ -41,12 +41,24 @@ pub fn own_window() -> usize {
 /// The Open dialog, owned by `owner` (from [`own_window`]) so it opens on top of the app
 /// instead of somewhere behind it.
 pub fn pick_files(owner: usize) -> Vec<std::path::PathBuf> {
+    open_dialog(
+        owner,
+        "Send files",
+        "All files\0*.*\0Photos\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0Documents\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt;*.zip\0\0",
+        true,
+    )
+}
+
+/// Picks one sound file for notifications.
+pub fn pick_sound(owner: usize) -> Option<std::path::PathBuf> {
+    open_dialog(owner, "Notification sound", "Sounds\0*.wav;*.mp3;*.wma;*.m4a\0All files\0*.*\0\0", false).into_iter().next()
+}
+
+fn open_dialog(owner: usize, title: &str, filter: &str, multi: bool) -> Vec<std::path::PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut buf = vec![0u16; 32768];
-    let filter: Vec<u16> = "All files\0*.*\0Photos\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0Documents\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt;*.zip\0\0"
-        .encode_utf16()
-        .collect();
-    let title = wide("Send files");
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title = wide(title);
     unsafe {
         let mut ofn: OPENFILENAMEW = std::mem::zeroed();
         ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -55,7 +67,7 @@ pub fn pick_files(owner: usize) -> Vec<std::path::PathBuf> {
         ofn.nMaxFile = buf.len() as u32;
         ofn.lpstrFilter = filter.as_ptr();
         ofn.lpstrTitle = title.as_ptr();
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | if multi { OFN_ALLOWMULTISELECT } else { 0 };
         if GetOpenFileNameW(&mut ofn) == 0 {
             return vec![];
         }
@@ -69,6 +81,30 @@ pub fn pick_files(owner: usize) -> Vec<std::path::PathBuf> {
             let dir = std::path::PathBuf::from(&parts[0]);
             parts[1..].iter().map(|f| dir.join(f)).collect()
         }
+    }
+}
+
+/// Plays a sound file (WAV, MP3, WMA…) once, in the background, through Windows' MCI.
+pub fn play_sound(path: &std::path::Path) {
+    use windows_sys::Win32::Media::Multimedia::mciSendStringW;
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let alias = format!("wsnd{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let path = path.display().to_string().replace('"', "");
+    std::thread::spawn(move || {
+        let send = |cmd: String| unsafe { mciSendStringW(wide(&cmd).as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut()) };
+        if send(format!("open \"{path}\" type mpegvideo alias {alias}")) == 0 {
+            send(format!("play {alias} wait"));
+            send(format!("close {alias}"));
+        }
+    });
+}
+
+/// Plays the Windows notification sound (for the "Play" button when no custom sound is set).
+pub fn play_default_sound() {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
+    let name = wide("Notification.Default");
+    unsafe {
+        PlaySoundW(name.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC);
     }
 }
 
