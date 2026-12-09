@@ -46,7 +46,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **Media:** photo, video and sticker previews in the chat; click a photo to open it full size; documents, voice messages, audio and videos are downloaded to your *Downloads* folder and opened.
 - **Profile pictures**, fetched as chats scroll into view and cached for two days.
 - **Read receipts** are sent when you open a chat; read state, pins, mutes and archive status stay in sync with your phone.
-- **Windows notifications** for new messages while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Pick your own **notification sound** (any `.wav` or `.mp3`) in ⋯ → *Sound: Choose…*.
+- **Windows notifications** for new messages while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of six built-in ones (Pop, Ding, Chime, Bubble, Marimba, Soft bell) or your own `.wav` / `.mp3`.
 - **Light, dark or the same as Windows** (⋯ menu), with WhatsApp's colors.
 - Only one window runs; starting it again brings the open one to the front.
 
@@ -79,7 +79,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `avatars\` | profile pictures |
 | `stickers\` | downloaded stickers |
 | `settings.json` | theme and notifications |
-| `sounds\` | your notification sound, if you picked one |
+| `sounds\`, `preset-sounds\` | your own notification sound, and the built-in ones once used |
 
 **Log out** in the ⋯ menu unlinks this computer from your phone and deletes the session and messages. Removing this computer under *Linked devices* on the phone does the same the next time the app connects.
 
@@ -99,6 +99,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `src/store.rs` | local chats, contacts and messages, saved as JSON |
 | `src/app.rs` | the window: QR screen, chat list, conversation, composer, photo viewer |
 | `src/media.rs` | image decoding, thumbnails, download paths |
+| `src/sounds.rs` | the built-in notification sounds, synthesized in code |
 | `src/sys.rs` | Windows bits: file picker, notifications, single instance |
 | `src/theme.rs` | WhatsApp colors, fonts, egui style |
 | `src/bidi.rs` | right-to-left text layout for egui |

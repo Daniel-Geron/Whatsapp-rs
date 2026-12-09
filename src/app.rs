@@ -163,10 +163,13 @@ struct Settings {
     /// Windows notifications for new messages while the window is in the background.
     #[serde(default = "yes")]
     notifications: bool,
-    /// The custom notification sound's file name (a copy kept in the data folder);
-    /// empty = the Windows sound.
+    /// The notification sound: empty = the Windows sound, "preset:<id>" = a built-in one
+    /// (see `sounds.rs`), otherwise the file name of your own sound in the data folder.
     #[serde(default)]
     sound: String,
+    /// Your own sound's file name (in `sounds\`), kept while a built-in one is picked.
+    #[serde(default)]
+    custom: String,
 }
 
 fn yes() -> bool {
@@ -178,7 +181,14 @@ impl Settings {
         crate::store::data_dir().join("settings.json")
     }
     fn load() -> Settings {
-        std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Settings { theme: String::new(), notifications: true, sound: String::new() })
+        let mut s: Settings = std::fs::read(Self::path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Settings { theme: String::new(), notifications: true, sound: String::new(), custom: String::new() });
+        if s.custom.is_empty() && !s.sound.is_empty() && !s.sound.starts_with("preset:") {
+            s.custom = s.sound.clone();
+        }
+        s
     }
     fn save(&self) {
         if let Ok(b) = serde_json::to_vec_pretty(self) {
@@ -389,11 +399,21 @@ impl App {
 
     /// The custom notification sound, if one is set and its file is still there.
     fn custom_sound(&self) -> Option<PathBuf> {
-        if self.settings.sound.is_empty() {
+        let s = &self.settings.sound;
+        if s.is_empty() {
             return None;
         }
-        let p = crate::store::data_dir().join("sounds").join(&self.settings.sound);
+        if let Some(id) = s.strip_prefix("preset:") {
+            return crate::sounds::path(id);
+        }
+        let p = crate::store::data_dir().join("sounds").join(s);
         p.exists().then_some(p)
+    }
+
+    /// Your own sound file (whether or not it's the one in use).
+    fn own_sound(&self) -> Option<PathBuf> {
+        let p = crate::store::data_dir().join("sounds").join(&self.settings.custom);
+        (!self.settings.custom.is_empty() && p.exists()).then_some(p)
     }
 
     /// Keeps a copy of a chosen sound file (so moving or deleting the original doesn't
@@ -406,7 +426,8 @@ impl App {
         let name = format!("{}-{file}", now());
         match std::fs::copy(src, dir.join(&name)) {
             Ok(_) => {
-                self.settings.sound = name;
+                self.settings.sound = name.clone();
+                self.settings.custom = name;
                 self.settings.save();
                 if let Some(p) = self.custom_sound() {
                     crate::sys::play_sound(&p);
@@ -1412,18 +1433,22 @@ impl App {
         if self.demo && ui.ctx().cumulative_frame_nr() == 2 && std::env::args().any(|a| a == "--menu") {
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&mr));
         }
-        egui::Popup::menu(&mr).show(|ui| {
+        // stays open while you pick a theme or try sounds; the other items close it
+        egui::Popup::menu(&mr).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(200.0);
             if ui.button("Archived chats").clicked() {
+                ui.close();
                 self.archived_view = true;
                 self.hidden_view = false;
             }
             let hidden = self.store.chats.values().filter(|c| c.hidden).count();
             if ui.button(format!("Hidden chats ({hidden})")).clicked() {
+                ui.close();
                 self.hidden_view = true;
                 self.archived_view = false;
             }
             if ui.button("Mark all as read").clicked() {
+                ui.close();
                 let ids: Vec<String> = self.store.chats.iter().filter(|(_, c)| (c.unread > 0 || c.marked_unread) && !c.hidden).map(|(k, _)| k.clone()).collect();
                 for id in ids {
                     let c = self.store.chats.get_mut(&id).unwrap();
@@ -1452,14 +1477,25 @@ impl App {
             if ui.checkbox(&mut self.settings.notifications, "Notifications").changed() {
                 changed = true;
             }
-            let custom = self.custom_sound();
-            let name = match &custom {
-                Some(_) => self.settings.sound.split_once('-').map_or(self.settings.sound.clone(), |(_, n)| n.to_string()),
-                None => "Windows default".to_string(),
-            };
-            ui.label(egui::RichText::new(format!("Sound: {name}")).font(font(12.5)).color(pal.dim));
+            ui.label(egui::RichText::new("Notification sound").font(font(12.5)).color(pal.dim));
+            let mut choices: Vec<(String, String)> = vec![(String::new(), "Windows default".into())];
+            choices.extend(crate::sounds::PRESETS.iter().map(|(id, n)| (format!("preset:{id}"), n.to_string())));
+            if self.own_sound().is_some() {
+                let c = &self.settings.custom;
+                choices.push((c.clone(), c.split_once('-').map_or(c.as_str(), |(_, n)| n).to_string()));
+            }
+            for (key, label) in choices {
+                if ui.radio(self.settings.sound == key, label).clicked() {
+                    self.settings.sound = key;
+                    changed = true;
+                    match self.custom_sound() {
+                        Some(p) => crate::sys::play_sound(&p),
+                        None => crate::sys::play_default_sound(),
+                    }
+                }
+            }
             ui.horizontal(|ui| {
-                if ui.button("Choose…").on_hover_text("Pick a .wav or .mp3 to play for new messages").clicked() {
+                if ui.button("Your own…").on_hover_text("Pick a .wav or .mp3 to play for new messages").clicked() {
                     let (owner, slot, ctx) = (crate::sys::own_window(), self.sound_pick.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
                         if let Some(p) = crate::sys::pick_sound(owner) {
@@ -1468,15 +1504,11 @@ impl App {
                         }
                     });
                 }
-                if ui.button("Play").clicked() {
-                    match &custom {
-                        Some(p) => crate::sys::play_sound(p),
+                if ui.button("▶ Play").clicked() {
+                    match self.custom_sound() {
+                        Some(p) => crate::sys::play_sound(&p),
                         None => crate::sys::play_default_sound(),
                     }
-                }
-                if custom.is_some() && ui.button("Default").on_hover_text("Go back to the Windows notification sound").clicked() {
-                    self.settings.sound.clear();
-                    changed = true;
                 }
             });
             if changed {
@@ -1486,6 +1518,7 @@ impl App {
             if !self.demo {
                 ui.separator();
                 if ui.button("Log out").clicked() {
+                    ui.close();
                     if let Some(c) = &self.conn {
                         c.logout();
                     }

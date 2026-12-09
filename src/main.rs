@@ -9,6 +9,7 @@ mod icon;
 mod media;
 mod net;
 mod raster;
+mod sounds;
 mod store;
 mod sys;
 mod theme;
