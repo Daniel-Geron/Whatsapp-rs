@@ -1,0 +1,6 @@
+/target
+*.db
+*.db-*
+chats.json
+settings.json
+*.exe

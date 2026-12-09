@@ -1,0 +1,43 @@
+[package]
+name = "whatsapp-rs"
+version = "0.1.0"
+edition = "2024"
+description = "A lightweight native WhatsApp client for Windows. No Electron, no browser engine."
+license = "MIT"
+
+[[bin]]
+name = "whatsapp"
+path = "src/main.rs"
+
+[dependencies]
+# GUI: egui rendered on the CPU into a plain Win32 window (winit + softbuffer/GDI), like gcal-rs.
+egui = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "0.4", default-features = false }
+# WhatsApp multi-device protocol (pairing, Signal encryption, history sync, media).
+whatsapp-rust = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+unicode-bidi = "0.3"
+qrcode = { version = "0.14", default-features = false }
+log = "0.4"
+base64 = "0.23"
+open = "5"
+ureq = "3"
+arboard = { version = "3.7", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading", "Win32_Security", "Win32_UI_Controls_Dialogs"] }
+windows = { version = "0.62", default-features = false, features = ["std", "Data_Xml_Dom", "UI_Notifications", "Foundation"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2

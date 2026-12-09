@@ -1,0 +1,1209 @@
+//! The connection to WhatsApp: runs the protocol library on a small Tokio runtime, turns its
+//! events into plain [`Net`] values for the UI thread, and runs the UI's commands.
+
+use crate::store::{Kind, Media, Msg, Quote, Status};
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use whatsapp_rust::download::{DownloadLimits, Downloadable, MediaType};
+use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore_binary::JidExt;
+use whatsapp_rust::types::events::Event;
+use whatsapp_rust::types::presence::{ChatActivity, ReceiptType};
+use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
+
+/// What the UI learns from the network.
+pub enum Net {
+    Qr(String),
+    /// The QR codes ran out without a scan; a click gets new ones.
+    QrExpired,
+    Connected,
+    Disconnected,
+    LoggedOut(String),
+    Me { pn: String, lid: String, name: String },
+    /// New or changed messages (chat id as received, may be a LID).
+    Items { items: Vec<(String, Item)>, live: bool },
+    History(Box<History>),
+    Receipt { chat: String, ids: Vec<String>, status: Status },
+    Typing { chat: String, who: String, on: bool },
+    Contact { jid: String, name: String },
+    PushName { jid: String, name: String },
+    /// A sticker finished downloading into the sticker cache (or failed).
+    StickerFile { hash: String, ok: bool },
+    /// A sticker was favorited or unfavorited on the phone.
+    FavSticker { hash: String, proto: Vec<u8>, ts: i64, on: bool },
+    /// The phone's favorite stickers were fetched.
+    StickersSynced,
+    Lid { lid: String, pn: String },
+    Groups(Vec<(String, String)>),
+    ChatMeta { jid: String, meta: Meta },
+    /// Our send finished: (chat, id, ok).
+    Sent { chat: String, id: String, error: Option<String> },
+    Downloaded { chat: String, id: String, result: Result<PathBuf, String> },
+    Avatar { jid: String, bytes: Option<Vec<u8>> },
+    /// Full-size image bytes for the viewer.
+    Image { chat: String, id: String, result: Result<Vec<u8>, String> },
+    Error(String),
+}
+
+pub enum Meta {
+    Pinned(i64),
+    Archived(bool),
+    Muted(i64),
+    Read(bool),
+}
+
+pub enum Item {
+    New(Msg),
+    React { target: String, who: String, emoji: String },
+    Edit { target: String, text: String },
+    Revoke { target: String },
+}
+
+#[derive(Default)]
+pub struct History {
+    pub chats: Vec<HistChat>,
+    pub items: Vec<(String, Item)>,
+    pub push_names: Vec<(String, String)>,
+    pub lids: Vec<(String, String)>,
+    pub progress: Option<u32>,
+}
+
+pub struct HistChat {
+    pub id: String,
+    pub name: String,
+    pub unread: u32,
+    pub marked_unread: bool,
+    pub pinned: i64,
+    pub archived: bool,
+    pub muted_until: i64,
+    pub ts: i64,
+}
+
+/// Handle the UI holds. Cheap to call from the UI thread: every network operation runs on the
+/// runtime and reports back through the channel.
+pub struct Conn {
+    rt: tokio::runtime::Runtime,
+    client: Arc<Mutex<Option<Arc<Client>>>>,
+    tx: Sender<Net>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn jid_str(j: &Jid) -> String {
+    j.to_non_ad_string()
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+impl Conn {
+    pub fn start(tx: Sender<Net>, wake: Arc<dyn Fn() + Send + Sync>) -> Conn {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("wa-net")
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let conn = Conn { rt, client: Arc::new(Mutex::new(None)), tx, wake };
+        conn.connect();
+        conn
+    }
+
+    fn connect(&self) {
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let slot = self.client.clone();
+        self.rt.spawn(async move {
+            let emit = {
+                let tx = tx.clone();
+                let wake = wake.clone();
+                move |n: Net| {
+                    let _ = tx.send(n);
+                    wake();
+                }
+            };
+            let db = crate::store::session_db();
+            let store = match SqliteStore::open(db.to_string_lossy().as_ref()).await {
+                Ok(s) => s,
+                Err(e) => {
+                    emit(Net::Error(format!("Can't open the session database: {e}")));
+                    return;
+                }
+            };
+            let em = emit.clone();
+            let bot = Bot::builder()
+                .with_backend(store)
+                .with_push_name("Windows")
+                .on_event(move |ev, client| {
+                    let em = em.clone();
+                    async move { handle_event(ev, client, em).await }
+                })
+                .build()
+                .await;
+            let bot = match bot {
+                Ok(b) => b,
+                Err(e) => {
+                    emit(Net::Error(format!("Can't start: {e}")));
+                    return;
+                }
+            };
+            *slot.lock().unwrap() = Some(bot.client());
+            let _ = bot.run().await;
+            emit(Net::Disconnected);
+        });
+    }
+
+    fn client(&self) -> Option<Arc<Client>> {
+        self.client.lock().unwrap().clone()
+    }
+
+    /// A fresh message id (the same format WhatsApp uses).
+    pub fn new_id(&self) -> Option<String> {
+        self.client().map(|c| c.generate_message_id().to_string())
+    }
+
+    pub fn send_text(&self, chat: String, id: String, text: String, quote: Option<(Quote, bool)>, ephemeral: u32) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let msg = match quote {
+                Some((q, _from_me)) => {
+                    let mut ctx = wa::ContextInfo::default();
+                    ctx.stanza_id = Some(q.id.clone());
+                    if !q.sender.is_empty() {
+                        ctx.participant = Some(q.sender.clone());
+                    }
+                    let mut quoted = wa::Message::default();
+                    quoted.conversation = Some(q.text.clone());
+                    ctx.quoted_message = MessageField::some(quoted);
+                    wa::Message::text_with_context(text, ctx)
+                }
+                None => wa::Message::text(text),
+            };
+            let error = send_with_id(&client, &chat, id.clone(), msg, ephemeral).await.err();
+            let _ = tx.send(Net::Sent { chat, id, error });
+            wake();
+        });
+    }
+
+    /// Uploads a file and sends it as a photo (images) or a document.
+    pub fn send_file(&self, chat: String, id: String, path: PathBuf, caption: String, ephemeral: u32) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r: Result<(), String> = async {
+                let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let mime = mime_for(&name);
+                let msg = if mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml" {
+                    let (w, h, thumb) = crate::media::thumbnail(&data).unwrap_or((0, 0, vec![]));
+                    let up = client.upload(data, MediaType::Image, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                    let mut im = wa::message::ImageMessage::default();
+                    im.url = Some(up.url);
+                    im.direct_path = Some(up.direct_path);
+                    im.media_key = Some(up.media_key.to_vec());
+                    im.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+                    im.file_sha256 = Some(up.file_sha256.to_vec());
+                    im.file_length = Some(up.file_length);
+                    im.media_key_timestamp = Some(up.media_key_timestamp);
+                    im.mimetype = Some(mime.to_string());
+                    if w > 0 {
+                        im.width = Some(w);
+                        im.height = Some(h);
+                    }
+                    if !thumb.is_empty() {
+                        im.jpeg_thumbnail = Some(thumb);
+                    }
+                    if !caption.is_empty() {
+                        im.caption = Some(caption.clone());
+                    }
+                    let mut m = wa::Message::default();
+                    m.image_message = MessageField::some(im);
+                    m
+                } else {
+                    let up = client.upload(data, MediaType::Document, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                    let mut d = wa::message::DocumentMessage::default();
+                    d.url = Some(up.url);
+                    d.direct_path = Some(up.direct_path);
+                    d.media_key = Some(up.media_key.to_vec());
+                    d.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+                    d.file_sha256 = Some(up.file_sha256.to_vec());
+                    d.file_length = Some(up.file_length);
+                    d.media_key_timestamp = Some(up.media_key_timestamp);
+                    d.mimetype = Some(mime.to_string());
+                    d.file_name = Some(name.clone());
+                    d.title = Some(name.clone());
+                    if !caption.is_empty() {
+                        d.caption = Some(caption.clone());
+                    }
+                    let mut m = wa::Message::default();
+                    m.document_message = MessageField::some(d);
+                    m
+                };
+                // let the UI show the real media message (thumbnail, file name) right away
+                if let Some(Item::New(mut local)) = convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
+                    local.status = Status::Pending;
+                    let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(local))], live: false });
+                    wake();
+                }
+                send_with_id(&client, &chat, id.clone(), msg, ephemeral).await
+            }
+            .await;
+            let _ = tx.send(Net::Sent { chat, id, error: r.err() });
+            wake();
+        });
+    }
+
+    pub fn react(&self, chat: String, target: String, sender: String, from_me: bool, emoji: String) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let Ok(chat_jid) = chat.parse::<Jid>() else { return };
+            let mut key = wa::MessageKey::default();
+            key.remote_jid = Some(chat.clone());
+            key.from_me = Some(from_me);
+            key.id = Some(target);
+            if chat_jid.is_group() && !from_me && !sender.is_empty() {
+                key.participant = Some(sender);
+            }
+            if let Err(e) = client.send_reaction_raw(chat_jid, key, &emoji).await {
+                let _ = tx.send(Net::Error(format!("Couldn't react: {e}")));
+            }
+        });
+    }
+
+    pub fn edit(&self, chat: String, target: String, text: String) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let Ok(chat_jid) = chat.parse::<Jid>() else { return };
+            if let Err(e) = client.edit_message_raw(chat_jid, target, wa::Message::text(text), Default::default()).await {
+                let _ = tx.send(Net::Error(format!("Couldn't edit: {e}")));
+            }
+        });
+    }
+
+    pub fn revoke(&self, chat: String, target: String, sender: String, from_me: bool) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let Ok(chat_jid) = chat.parse::<Jid>() else { return };
+            let sender_jid = sender.parse::<Jid>().ok();
+            let Ok(id) = MessageId::try_from(target.as_str()) else { return };
+            let r = match MessageRef::new(&chat_jid, id, sender_jid.as_ref(), from_me) {
+                Ok(r) => client.revoke_message(&r).await.map(|_| ()).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = r {
+                let _ = tx.send(Net::Error(format!("Couldn't delete: {e}")));
+            }
+        });
+    }
+
+    /// Sends read receipts: `ids` grouped by sender (groups need the sender).
+    pub fn mark_read(&self, chat: String, ids: Vec<(String, String)>) {
+        let Some(client) = self.client() else { return };
+        self.rt.spawn(async move {
+            let Ok(chat_jid) = chat.parse::<Jid>() else { return };
+            let mut by_sender: Vec<(String, Vec<String>)> = vec![];
+            for (id, sender) in ids {
+                match by_sender.iter_mut().find(|(s, _)| *s == sender) {
+                    Some((_, v)) => v.push(id),
+                    None => by_sender.push((sender, vec![id])),
+                }
+            }
+            for (sender, ids) in by_sender {
+                let sj = if chat_jid.is_group() { sender.parse::<Jid>().ok() } else { None };
+                let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                for chunk in refs.chunks(50) {
+                    let _ = client.mark_as_read(&chat_jid, sj.as_ref(), chunk).await;
+                }
+            }
+        });
+    }
+
+    pub fn typing(&self, chat: String, on: bool) {
+        let Some(client) = self.client() else { return };
+        self.rt.spawn(async move {
+            let Ok(j) = chat.parse::<Jid>() else { return };
+            let _ = client.chatstate().send(&j, if on { ChatActivity::Typing } else { ChatActivity::Idle }).await;
+        });
+    }
+
+    /// Downloads a sticker into the local sticker cache (a few at a time).
+    pub fn fetch_sticker(&self, hash: String, proto: Vec<u8>) {
+        static LIMIT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let limit = LIMIT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4))).clone();
+        self.rt.spawn(async move {
+            let _permit = limit.acquire().await;
+            let r: Result<(), String> = async {
+                let m = wa::Message::decode_from_slice(&proto).map_err(|e| e.to_string())?;
+                let s = m.get_base_message().sticker_message.as_option().ok_or("not a sticker")?.clone();
+                let bytes = client.download(&s, DownloadLimits::default()).await.map_err(|e| e.to_string())?;
+                std::fs::write(crate::media::sticker_path(&hash), bytes).map_err(|e| e.to_string())
+            }
+            .await;
+            if let Err(e) = &r {
+                log::warn!("sticker {hash}: {e}");
+            }
+            let _ = tx.send(Net::StickerFile { hash, ok: r.is_ok() });
+            wake();
+        });
+    }
+
+    /// Sends a sticker from the local sticker cache.
+    pub fn send_sticker(&self, chat: String, id: String, hash: String, ephemeral: u32) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r: Result<(), String> = async {
+                let data = std::fs::read(crate::media::sticker_path(&hash)).map_err(|e| e.to_string())?;
+                let animated = crate::media::webp_animated(&data);
+                let (w, h) = image::load_from_memory(&data).map(|i| (i.width(), i.height())).unwrap_or((512, 512));
+                let up = client.upload(data, MediaType::Sticker, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                let mut s = wa::message::StickerMessage::default();
+                s.url = Some(up.url);
+                s.direct_path = Some(up.direct_path);
+                s.media_key = Some(up.media_key.to_vec());
+                s.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+                s.file_sha256 = Some(up.file_sha256.to_vec());
+                s.file_length = Some(up.file_length);
+                s.media_key_timestamp = Some(up.media_key_timestamp);
+                s.mimetype = Some("image/webp".into());
+                s.width = Some(w);
+                s.height = Some(h);
+                s.is_animated = Some(animated);
+                s.sticker_sent_ts = Some(now() * 1000);
+                let mut msg = wa::Message::default();
+                msg.sticker_message = MessageField::some(s);
+                if let Some(Item::New(mut local)) = convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
+                    local.status = Status::Pending;
+                    let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(local))], live: false });
+                    wake();
+                }
+                send_with_id(&client, &chat, id.clone(), msg, ephemeral).await
+            }
+            .await;
+            let _ = tx.send(Net::Sent { chat, id, error: r.err() });
+            wake();
+        });
+    }
+
+    /// Replays the app-state collection that holds favorite stickers, for sessions linked
+    /// before this app kept them.
+    pub fn sync_stickers(&self) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            // let the initial sync after connecting finish first
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            match client.resync_app_state_collection(whatsapp_rust::WAPatchName::RegularLow).await {
+                Ok(_) => {
+                    let _ = tx.send(Net::StickersSynced);
+                    wake();
+                }
+                Err(e) => log::warn!("sticker sync: {e}"),
+            }
+        });
+    }
+
+    /// Unpins a chat on the phone too (phone pins sync to all linked devices).
+    pub fn unpin(&self, chat: String) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let Ok(j) = chat.parse::<Jid>() else { return };
+            if let Err(e) = client.chat_actions().unpin_chat(&j).await {
+                let _ = tx.send(Net::Error(format!("Couldn't unpin on the phone: {e}")));
+            }
+        });
+    }
+
+    pub fn subscribe_presence(&self, chat: String) {
+        let Some(client) = self.client() else { return };
+        self.rt.spawn(async move {
+            if let Ok(j) = chat.parse::<Jid>() {
+                if !j.is_group() {
+                    let _ = client.presence().subscribe(j).await;
+                }
+            }
+        });
+    }
+
+    /// Downloads a media message. `open_after` saves it to Downloads, otherwise the bytes come
+    /// back for the image viewer.
+    pub fn download(&self, chat: String, id: String, proto: Vec<u8>, file_name: String, to_viewer: bool) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r: Result<Vec<u8>, String> = async {
+                let m = wa::Message::decode_from_slice(&proto).map_err(|e| e.to_string())?;
+                let d: &dyn Downloadable = if let Some(x) = m.image_message.as_option() {
+                    x
+                } else if let Some(x) = m.video_message.as_option().or(m.ptv_message.as_option()) {
+                    x
+                } else if let Some(x) = m.audio_message.as_option() {
+                    x
+                } else if let Some(x) = m.document_message.as_option() {
+                    x
+                } else if let Some(x) = m.sticker_message.as_option() {
+                    x
+                } else {
+                    return Err("nothing to download".into());
+                };
+                client.download(d, DownloadLimits::default()).await.map_err(|e| e.to_string())
+            }
+            .await;
+            if to_viewer {
+                let _ = tx.send(Net::Image { chat, id, result: r });
+            } else {
+                let result = r.and_then(|bytes| {
+                    let path = crate::media::unique_download_path(&file_name);
+                    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                    Ok(path)
+                });
+                let _ = tx.send(Net::Downloaded { chat, id, result });
+            }
+            wake();
+        });
+    }
+
+    pub fn fetch_avatar(&self, jid: String) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let Ok(j) = jid.parse::<Jid>() else { return };
+            let target = if j.is_group() { ProfilePictureTarget::Group(&j) } else { ProfilePictureTarget::Contact(&j) };
+            let found = client
+                .pictures()
+                .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Preview))
+                .await
+                .ok()
+                .and_then(|l| l.into_found());
+            let bytes = match found {
+                Some(p) => tokio::task::spawn_blocking(move || {
+                    let mut r = ureq::get(&p.url).call().ok()?;
+                    r.body_mut().with_config().limit(4 << 20).read_to_vec().ok()
+                })
+                .await
+                .ok()
+                .flatten(),
+                None => None,
+            };
+            let _ = tx.send(Net::Avatar { jid, bytes });
+            wake();
+        });
+    }
+
+    pub fn fetch_groups(&self) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            if let Ok(groups) = client.groups().list_participating().await {
+                let v = groups.into_iter().filter_map(|g| Some((jid_str(&g.id), g.subject?))).collect();
+                let _ = tx.send(Net::Groups(v));
+                wake();
+            }
+        });
+    }
+
+    pub fn logout(&self) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let _ = client.logout().await;
+            let _ = tx.send(Net::LoggedOut("Signed out".into()));
+            wake();
+        });
+    }
+
+    pub fn shutdown(self) {
+        if let Some(c) = self.client() {
+            self.rt.block_on(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), c.shutdown()).await;
+            });
+        }
+        self.rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    }
+}
+
+async fn send_with_id(client: &Client, chat: &str, id: String, msg: wa::Message, ephemeral: u32) -> Result<(), String> {
+    let jid = chat.parse::<Jid>().map_err(|e| e.to_string())?;
+    let mut opts = SendOptions::default();
+    if let Ok(mid) = MessageId::try_from(id.as_str()) {
+        opts = opts.with_message_id(mid);
+    }
+    if ephemeral > 0 {
+        opts = opts.with_ephemeral_expiration(ephemeral);
+    }
+    client.send(SendRequest::new(&jid, msg).with_options(opts)).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub fn mime_for(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "zip" => "application/zip",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        _ => "application/octet-stream",
+    }
+}
+
+// ------------------------------------------------------------------ events
+
+async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + Clone + Send + Sync + 'static) {
+    match &*ev {
+        Event::PairingQrCode(q) => emit(Net::Qr(q.code.clone())),
+        Event::PairingQrCodesExhausted(_) => emit(Net::QrExpired),
+        Event::PairSuccess(_) | Event::Connected(_) => {
+            emit(Net::Connected);
+            if matches!(&*ev, Event::Connected(_)) {
+                let pn = client.pn().map(|j| jid_str(&j)).unwrap_or_default();
+                let lid = client.lid().map(|j| jid_str(&j)).unwrap_or_default();
+                let name = client.push_name();
+                emit(Net::Me { pn, lid, name });
+                let _ = client.presence().set_available().await;
+            }
+        }
+        Event::Disconnected(_) => emit(Net::Disconnected),
+        Event::LoggedOut(l) => emit(Net::LoggedOut(format!("{:?}", l.reason))),
+        Event::Messages(batch) => {
+            let live = matches!(batch.origin, BatchOrigin::Live);
+            let mut items = vec![];
+            for m in batch.iter() {
+                let src = &m.info.source;
+                let mut chat = jid_str(&src.chat);
+                // learn LID <-> phone pairs, so one person is one chat
+                for (a, b) in [(Some(&src.sender), src.sender_alt.as_ref()), (src.recipient.as_ref(), src.recipient_alt.as_ref())] {
+                    if let (Some(a), Some(b)) = (a, b) {
+                        let (a, b) = (jid_str(a), jid_str(b));
+                        if a.ends_with("@lid") && b.ends_with("@s.whatsapp.net") {
+                            emit(Net::Lid { lid: a, pn: b });
+                        } else if b.ends_with("@lid") && a.ends_with("@s.whatsapp.net") {
+                            emit(Net::Lid { lid: b, pn: a });
+                        }
+                    }
+                }
+                if chat == "status@broadcast" {
+                    continue;
+                }
+                if chat.ends_with("@broadcast") {
+                    chat = jid_str(&src.sender);
+                }
+                let sender = if src.is_from_me { String::new() } else { jid_str(&src.sender) };
+                if !src.is_from_me && !m.info.push_name.is_empty() {
+                    emit(Net::PushName { jid: jid_str(&src.sender), name: m.info.push_name.to_string() });
+                }
+                if let Some(item) = convert(
+                    &m.message,
+                    m.info.id.to_string(),
+                    src.is_from_me,
+                    sender,
+                    m.info.push_name.to_string(),
+                    m.info.timestamp.as_secs(),
+                ) {
+                    let item = match item {
+                        Item::New(mut msg) => {
+                            msg.status = if msg.from_me { Status::Sent } else { Status::Delivered };
+                            Item::New(msg)
+                        }
+                        other => other,
+                    };
+                    items.push((chat, item));
+                }
+            }
+            if !items.is_empty() {
+                emit(Net::Items { items, live });
+            }
+        }
+        Event::Receipt(r) => {
+            let status = match r.r#type {
+                ReceiptType::Delivered => Status::Delivered,
+                ReceiptType::Read | ReceiptType::ReadSelf => Status::Read,
+                ReceiptType::Played | ReceiptType::PlayedSelf => Status::Played,
+                _ => return,
+            };
+            let chat = jid_str(&r.source.chat);
+            let ids = r.message_ids.iter().map(|i| i.to_string()).collect();
+            if matches!(r.r#type, ReceiptType::ReadSelf) {
+                // we read it on another device
+                emit(Net::ChatMeta { jid: chat, meta: Meta::Read(true) });
+                return;
+            }
+            emit(Net::Receipt { chat, ids, status });
+        }
+        Event::ServerAck(a) => {
+            if a.class.as_deref() == Some("message") && a.error.is_none() {
+                if let Some(from) = &a.from {
+                    emit(Net::Receipt { chat: jid_str(from), ids: vec![a.id.clone()], status: Status::Sent });
+                }
+            }
+        }
+        Event::ChatPresence(p) => {
+            let on = !matches!(p.state, ChatActivity::Idle);
+            emit(Net::Typing { chat: jid_str(&p.source.chat), who: jid_str(&p.source.sender), on });
+        }
+        Event::ContactUpdate(c) => {
+            let jid = jid_str(&c.jid);
+            let a = &c.action;
+            if let (Some(lid), Some(pn)) = (a.lid_jid.as_ref(), a.pn_jid.as_ref()) {
+                emit(Net::Lid { lid: lid.clone(), pn: pn.clone() });
+            }
+            let name = a.full_name.clone().or_else(|| a.first_name.clone()).unwrap_or_default();
+            if !name.is_empty() {
+                emit(Net::Contact { jid, name });
+            }
+        }
+        Event::FavoriteStickerUpdate(u) => {
+            use base64::Engine;
+            let a = &u.action;
+            let Ok(sha) = base64::engine::general_purpose::STANDARD.decode(&u.filehash) else { return };
+            let mut s = wa::message::StickerMessage::default();
+            s.url = a.url.clone();
+            s.direct_path = a.direct_path.clone();
+            s.media_key = a.media_key.clone();
+            s.file_enc_sha256 = a.file_enc_sha256.clone();
+            s.file_sha256 = Some(sha.clone());
+            s.file_length = a.file_length;
+            s.mimetype = a.mimetype.clone();
+            s.width = a.width;
+            s.height = a.height;
+            let mut m = wa::Message::default();
+            m.sticker_message = MessageField::some(s);
+            emit(Net::FavSticker { hash: hex(&sha), proto: m.encode_to_vec(), ts: u.timestamp.as_secs(), on: a.is_favorite.unwrap_or(false) });
+        }
+        Event::PinUpdate(p) => {
+            let pinned = if p.action.pinned.unwrap_or(false) { p.timestamp.as_secs() } else { 0 };
+            emit(Net::ChatMeta { jid: jid_str(&p.jid), meta: Meta::Pinned(pinned) });
+        }
+        Event::ArchiveUpdate(a) => {
+            emit(Net::ChatMeta { jid: jid_str(&a.jid), meta: Meta::Archived(a.action.archived.unwrap_or(false)) });
+        }
+        Event::MuteUpdate(m) => {
+            let until = if m.action.muted.unwrap_or(false) {
+                match m.action.mute_end_timestamp {
+                    Some(t) if t > 0 => t / if t > 100_000_000_000 { 1000 } else { 1 },
+                    _ => -1,
+                }
+            } else {
+                0
+            };
+            emit(Net::ChatMeta { jid: jid_str(&m.jid), meta: Meta::Muted(until) });
+        }
+        Event::MarkChatAsReadUpdate(r) => {
+            emit(Net::ChatMeta { jid: jid_str(&r.jid), meta: Meta::Read(r.action.read.unwrap_or(false)) });
+        }
+        Event::GroupUpdate(_) => {
+            // subjects can change; a cheap refresh of all subjects
+            let c = client.clone();
+            let em = emit.clone();
+            if let Ok(groups) = c.groups().list_participating().await {
+                em(Net::Groups(groups.into_iter().filter_map(|g| Some((jid_str(&g.id), g.subject?))).collect()));
+            }
+        }
+        Event::HistorySync(hs) => {
+            let hs = (**hs).clone();
+            let em = emit.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(h) = hs.get() {
+                    let mut out = convert_history(h);
+                    out.progress = hs.progress();
+                    em(Net::History(Box::new(out)));
+                }
+            })
+            .await;
+        }
+        _ => {}
+    }
+}
+
+fn status_of(s: Option<wa::web_message_info::Status>) -> Status {
+    use wa::web_message_info::Status as S;
+    match s {
+        Some(S::ERROR) => Status::Error,
+        Some(S::PENDING) => Status::Pending,
+        Some(S::SERVER_ACK) => Status::Sent,
+        Some(S::DELIVERY_ACK) => Status::Delivered,
+        Some(S::READ) => Status::Read,
+        Some(S::PLAYED) => Status::Played,
+        _ => Status::Sent,
+    }
+}
+
+fn convert_history(h: &wa::HistorySync) -> History {
+    let mut out = History::default();
+    for p in &h.pushnames {
+        if let (Some(id), Some(name)) = (&p.id, &p.pushname) {
+            if !name.is_empty() {
+                out.push_names.push((id.clone(), name.clone()));
+            }
+        }
+    }
+    for m in &h.phone_number_to_lid_mappings {
+        if let (Some(pn), Some(lid)) = (&m.pn_jid, &m.lid_jid) {
+            out.lids.push((lid.clone(), pn.clone()));
+        }
+    }
+    for c in &h.conversations {
+        let id = c.id.clone();
+        if id == "status@broadcast" || id.is_empty() {
+            continue;
+        }
+        if let (Some(lid), Some(pn)) = (&c.lid_jid, &c.pn_jid) {
+            out.lids.push((lid.clone(), pn.clone()));
+        } else if id.ends_with("@lid") {
+            if let Some(pn) = &c.pn_jid {
+                out.lids.push((id.clone(), pn.clone()));
+            }
+        } else if id.ends_with("@s.whatsapp.net") {
+            if let Some(lid) = &c.lid_jid {
+                out.lids.push((lid.clone(), id.clone()));
+            }
+        }
+        let name = c.name.clone().or_else(|| c.display_name.clone()).unwrap_or_default();
+        let mute = c.mute_end_time.unwrap_or(0) as i64;
+        out.chats.push(HistChat {
+            id: id.clone(),
+            name,
+            unread: c.unread_count.unwrap_or(0),
+            marked_unread: c.marked_as_unread.unwrap_or(false),
+            pinned: c.pinned.unwrap_or(0) as i64,
+            archived: c.archived.unwrap_or(false),
+            muted_until: if mute > 100_000_000_000 { mute / 1000 } else { mute },
+            ts: c.conversation_timestamp.or(c.last_msg_timestamp).unwrap_or(0) as i64,
+        });
+        for hm in &c.messages {
+            let Some(w) = hm.message.as_option() else { continue };
+            let Some(key) = w.key.as_option() else { continue };
+            let Some(msg) = w.message.as_option() else { continue };
+            let from_me = key.from_me.unwrap_or(false);
+            let sender = if from_me {
+                String::new()
+            } else {
+                key.participant.clone().or_else(|| w.participant.clone()).unwrap_or_else(|| id.clone())
+            };
+            let sender = sender.split(':').next().map(|u| {
+                // strip a device suffix ("123:4@s.whatsapp.net")
+                if let Some((user, server)) = sender.split_once('@') {
+                    format!("{}@{}", user.split(':').next().unwrap_or(user), server)
+                } else {
+                    u.to_string()
+                }
+            });
+            let sender = sender.unwrap_or_default();
+            let Some(item) = convert(
+                msg,
+                key.id.clone().unwrap_or_default(),
+                from_me,
+                sender,
+                w.push_name.clone().unwrap_or_default(),
+                w.message_timestamp.unwrap_or(0) as i64,
+            ) else {
+                continue;
+            };
+            let item = match item {
+                Item::New(mut m) => {
+                    m.status = if from_me { status_of(w.status) } else { Status::Read };
+                    m.starred = w.starred.unwrap_or(false);
+                    for r in &w.reactions {
+                        let (Some(k), Some(t)) = (r.key.as_option(), &r.text) else { continue };
+                        if t.is_empty() {
+                            continue;
+                        }
+                        let who = if k.from_me.unwrap_or(false) {
+                            "me".to_string()
+                        } else {
+                            k.participant.clone().or_else(|| k.remote_jid.clone()).unwrap_or_default()
+                        };
+                        m.reactions.push((who, t.clone()));
+                    }
+                    Item::New(m)
+                }
+                other => other,
+            };
+            out.items.push((id.clone(), item));
+        }
+    }
+    out
+}
+
+fn ctx_quote(ctx: Option<&wa::ContextInfo>) -> (Option<Quote>, bool) {
+    let Some(c) = ctx else { return (None, false) };
+    let forwarded = c.is_forwarded.unwrap_or(false);
+    let quote = c.stanza_id.as_ref().map(|id| {
+        let text = c
+            .quoted_message
+            .as_option()
+            .map(|q| {
+                let mut s = String::new();
+                if let Some(Item::New(m)) = convert(q, String::new(), false, String::new(), String::new(), 0) {
+                    s = m.preview();
+                }
+                s
+            })
+            .unwrap_or_default();
+        Quote { id: id.clone(), sender: c.participant.clone().unwrap_or_default(), text }
+    });
+    (quote, forwarded)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The sticker cache key (hex SHA-256 of the file) of an encoded sticker message.
+pub fn sticker_hash(proto: &[u8]) -> String {
+    wa::Message::decode_from_slice(proto)
+        .ok()
+        .and_then(|m| m.get_base_message().sticker_message.as_option().and_then(|s| s.file_sha256.as_ref().map(|h| hex(h))))
+        .unwrap_or_default()
+}
+
+fn encode_base(m: &wa::Message) -> Vec<u8> {
+    m.encode_to_vec()
+}
+
+/// Turns a decrypted message into something the store understands.
+pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, push_name: String, ts: i64) -> Option<Item> {
+    let m = msg.get_base_message();
+    if let Some(p) = m.protocol_message.as_option() {
+        use wa::message::protocol_message::Type as T;
+        let target = p.key.as_option().and_then(|k| k.id.clone())?;
+        return match p.r#type {
+            Some(T::REVOKE) => Some(Item::Revoke { target }),
+            Some(T::MESSAGE_EDIT) => {
+                let text = p.edited_message.as_option().map(|e| {
+                    let e = e.get_base_message();
+                    e.text_content().or_else(|| e.get_caption()).unwrap_or("").to_string()
+                })?;
+                Some(Item::Edit { target, text })
+            }
+            _ => None,
+        };
+    }
+    if let Some(r) = m.reaction_message.as_option() {
+        let target = r.key.as_option().and_then(|k| k.id.clone())?;
+        let who = if from_me { "me".to_string() } else { sender };
+        return Some(Item::React { target, who, emoji: r.text.clone().unwrap_or_default() });
+    }
+    // an edit can also arrive as `edited_message` wrapping a protocol message
+    if let Some(e) = m.edited_message.as_option().and_then(|w| w.message.as_option()) {
+        return convert(e, id, from_me, sender, push_name, ts);
+    }
+    // wrappers around an ordinary message: documents with a caption, photos of an album,
+    // animated stickers, @-mentions of a group, forwarded bot replies, new poll formats
+    for w in [
+        &m.document_with_caption_message,
+        &m.associated_child_message,
+        &m.lottie_sticker_message,
+        &m.group_mentioned_message,
+        &m.bot_forwarded_message,
+        &m.poll_creation_message_v4,
+        &m.question_message,
+    ] {
+        if let Some(inner) = w.as_option().and_then(|f| f.message.as_option()) {
+            return convert(inner, id, from_me, sender, push_name, ts);
+        }
+    }
+
+    let mut out = Msg { id, from_me, sender, push_name, ts, ..Default::default() };
+    let media = |thumb: Option<&Vec<u8>>, mime: Option<&String>, size: Option<u64>| Media {
+        thumb: thumb.cloned().unwrap_or_default(),
+        proto: encode_base(m),
+        mime: mime.cloned().unwrap_or_default(),
+        size: size.unwrap_or(0),
+        ..Default::default()
+    };
+    let ctx;
+    if let Some(t) = &m.conversation {
+        out.text = t.clone();
+        ctx = None;
+    } else if let Some(t) = m.extended_text_message.as_option() {
+        out.text = t.text.clone().unwrap_or_default();
+        ctx = t.context_info.as_option();
+    } else if let Some(i) = m.image_message.as_option() {
+        out.kind = Kind::Image;
+        out.text = i.caption.clone().unwrap_or_default();
+        let mut md = media(i.jpeg_thumbnail.as_ref(), i.mimetype.as_ref(), i.file_length);
+        md.w = i.width.unwrap_or(0);
+        md.h = i.height.unwrap_or(0);
+        out.media = Some(md);
+        ctx = i.context_info.as_option();
+    } else if let Some(v) = m.video_message.as_option().or(m.ptv_message.as_option()) {
+        out.kind = if v.gif_playback.unwrap_or(false) { Kind::Gif } else { Kind::Video };
+        out.text = v.caption.clone().unwrap_or_default();
+        let mut md = media(v.jpeg_thumbnail.as_ref(), v.mimetype.as_ref(), v.file_length);
+        md.w = v.width.unwrap_or(0);
+        md.h = v.height.unwrap_or(0);
+        md.seconds = v.seconds.unwrap_or(0);
+        md.file_name = format!("video-{}.mp4", out.id);
+        out.media = Some(md);
+        ctx = v.context_info.as_option();
+    } else if let Some(a) = m.audio_message.as_option() {
+        out.kind = if a.ptt.unwrap_or(false) { Kind::Voice } else { Kind::Audio };
+        let mut md = media(None, a.mimetype.as_ref(), a.file_length);
+        md.seconds = a.seconds.unwrap_or(0);
+        let ext = if md.mime.contains("ogg") { "ogg" } else if md.mime.contains("mpeg") { "mp3" } else { "m4a" };
+        md.file_name = format!("audio-{}.{ext}", out.id);
+        out.media = Some(md);
+        ctx = a.context_info.as_option();
+    } else if let Some(d) = m.document_message.as_option() {
+        out.kind = Kind::Document;
+        out.text = d.caption.clone().unwrap_or_default();
+        let mut md = media(d.jpeg_thumbnail.as_ref(), d.mimetype.as_ref(), d.file_length);
+        md.file_name = d.file_name.clone().or_else(|| d.title.clone()).unwrap_or_else(|| "document".into());
+        out.media = Some(md);
+        ctx = d.context_info.as_option();
+    } else if let Some(s) = m.sticker_message.as_option() {
+        out.kind = Kind::Sticker;
+        let mut md = media(s.png_thumbnail.as_ref(), s.mimetype.as_ref(), s.file_length);
+        md.w = s.width.unwrap_or(0);
+        md.h = s.height.unwrap_or(0);
+        md.hash = s.file_sha256.as_ref().map(|h| hex(h)).unwrap_or_default();
+        out.media = Some(md);
+        ctx = s.context_info.as_option();
+    } else if let Some(l) = m.location_message.as_option().or(m.live_location_message.as_option().map(|_| unreachable_location())) {
+        out.kind = Kind::Location;
+        let (lat, lon) = (l.degrees_latitude.unwrap_or(0.0), l.degrees_longitude.unwrap_or(0.0));
+        let name = l.name.clone().unwrap_or_default();
+        out.text = if name.is_empty() { format!("https://maps.google.com/?q={lat},{lon}") } else { format!("{name}\nhttps://maps.google.com/?q={lat},{lon}") };
+        ctx = l.context_info.as_option();
+    } else if let Some(c) = m.contact_message.as_option() {
+        out.kind = Kind::Contact;
+        out.text = c.display_name.clone().unwrap_or_default();
+        ctx = c.context_info.as_option();
+    } else if let Some(c) = m.contacts_array_message.as_option() {
+        out.kind = Kind::Contact;
+        out.text = c.display_name.clone().unwrap_or_else(|| format!("{} contacts", c.contacts.len()));
+        ctx = None;
+    } else if let Some(p) =
+        m.poll_creation_message.as_option().or(m.poll_creation_message_v2.as_option()).or(m.poll_creation_message_v3.as_option())
+    {
+        out.kind = Kind::Poll;
+        let mut t = p.name.clone().unwrap_or_default();
+        for o in &p.options {
+            if let Some(n) = &o.option_name {
+                t.push_str("\n○ ");
+                t.push_str(n);
+            }
+        }
+        out.text = t;
+        ctx = p.context_info.as_option();
+    } else if let Some(e) = m.event_message.as_option() {
+        let mut t = format!("📅 {}", e.name.clone().unwrap_or_else(|| "Event".into()));
+        if e.is_canceled.unwrap_or(false) {
+            t.push_str(" (canceled)");
+        }
+        if let Some(s) = e.start_time.filter(|s| *s > 0) {
+            t.push_str("\n");
+            t.push_str(&local_time(s));
+            if let Some(end) = e.end_time.filter(|e| *e > s) {
+                t.push_str(" – ");
+                t.push_str(&local_time(end));
+            }
+        }
+        if let Some(l) = e.location.as_option().and_then(|l| l.name.clone()).filter(|n| !n.is_empty()) {
+            t.push_str(&format!("
+📍 {l}"));
+        }
+        if let Some(d) = e.description.clone().filter(|d| !d.is_empty()) {
+            t.push_str(&format!("
+
+{d}"));
+        }
+        if let Some(j) = e.join_link.clone().filter(|j| !j.is_empty()) {
+            t.push_str(&format!("
+{j}"));
+        }
+        out.text = t;
+        ctx = e.context_info.as_option();
+    } else if let Some(g) = m.group_invite_message.as_option() {
+        let mut t = format!("👥 Invitation to join \"{}\"", g.group_name.clone().unwrap_or_default());
+        if let Some(c) = g.caption.clone().filter(|c| !c.is_empty()) {
+            t.push_str(&format!("
+{c}"));
+        }
+        t.push_str("
+Open WhatsApp on your phone to join.");
+        out.text = t;
+        ctx = None;
+    } else if let Some(c) = m.scheduled_call_creation_message.as_option() {
+        let when = c.scheduled_timestamp_ms.map(|ms| local_time(ms / 1000)).unwrap_or_default();
+        out.text = format!("📞 Scheduled call: {}
+{when}", c.title.clone().unwrap_or_default());
+        ctx = None;
+    } else if let Some(b) = m.buttons_message.as_option() {
+        out.text = [b.content_text.clone(), b.footer_text.clone()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("
+
+");
+        ctx = b.context_info.as_option();
+    } else if let Some(i) = m.interactive_message.as_option() {
+        out.text = i.body.as_option().and_then(|b| b.text.clone()).unwrap_or_default();
+        ctx = i.context_info.as_option();
+    } else if let Some(l) = m.list_message.as_option() {
+        out.text = [l.title.clone(), l.description.clone(), l.footer_text.clone()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("
+
+");
+        ctx = l.context_info.as_option();
+    } else if let Some(t) = m.template_message.as_option() {
+        out.text = t.hydrated_template.as_option().and_then(|h| h.hydrated_content_text.clone()).unwrap_or_default();
+        ctx = t.context_info.as_option();
+    } else if m.request_phone_number_message.is_set() {
+        out.kind = Kind::System;
+        out.text = "Asked for your phone number".into();
+        ctx = None;
+    } else if m.status_mention_message.is_set() || m.group_status_mention_message.is_set() {
+        out.kind = Kind::System;
+        out.text = "Mentioned this chat in a status update".into();
+        ctx = None;
+    } else if m.album_message.is_set()
+        || m.placeholder_message.is_set()
+        || m.enc_reaction_message.is_set()
+        || m.enc_event_response_message.is_set()
+        || m.enc_comment_message.is_set()
+        || m.secret_encrypted_message.is_set()
+        || m.message_history_bundle.is_set()
+        || m.message_history_notice.is_set()
+        || m.poll_result_snapshot_message.is_set()
+        || m.sticker_sync_rmr_message.is_set()
+    {
+        // an album's photos, votes, encrypted reactions… arrive as messages of their own
+        return None;
+    } else if m.sender_key_distribution_message.is_set()
+        || m.poll_update_message.is_set()
+        || m.keep_in_chat_message.is_set()
+        || m.pin_in_chat_message.is_set()
+        || m.message_context_info.is_set() && is_empty_content(m)
+    {
+        return None;
+    } else if m.call_log_messsage.is_set() {
+        out.kind = Kind::System;
+        out.text = "Call".into();
+        ctx = None;
+    } else if is_empty_content(m) {
+        return None;
+    } else {
+        out.kind = Kind::Other;
+        let what = message_type(m);
+        log::warn!("unsupported message type {what}");
+        out.text = format!("This message ({what}) isn't supported here. Open WhatsApp on your phone to see it.");
+        ctx = None;
+    }
+    let (q, fwd) = ctx_quote(ctx);
+    out.quote = q;
+    out.forwarded = fwd;
+    Some(Item::New(out))
+}
+
+/// Never called: `live_location_message` has a different type, so it is handled by mapping
+/// it to "no location" above. Kept to make the `or` chain type-check.
+fn unreachable_location() -> &'static wa::message::LocationMessage {
+    static EMPTY: std::sync::OnceLock<wa::message::LocationMessage> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(Default::default)
+}
+
+/// The name of the first field set in a message, to say what an unsupported one is.
+fn message_type(m: &wa::Message) -> String {
+    match serde_json::to_value(m) {
+        Ok(serde_json::Value::Object(o)) => o
+            .into_iter()
+            .find(|(k, v)| !v.is_null() && !k.contains("context") && !matches!(v, serde_json::Value::Array(a) if a.is_empty()))
+            .map(|(k, _)| k.trim_end_matches("_message").trim_end_matches("Message").replace('_', " "))
+            .unwrap_or_else(|| "unknown".into()),
+        _ => "unknown".into(),
+    }
+}
+
+fn local_time(secs: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(secs, 0).single().map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default()
+}
+
+fn is_empty_content(m: &wa::Message) -> bool {
+    m.encode_to_vec().len() < 4 || (m.conversation.is_none() && !m.extended_text_message.is_set() && m.message_context_info.is_set() && {
+        let mut c = m.clone();
+        c.message_context_info = MessageField::none();
+        c.encode_to_vec().is_empty()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_of(m: &wa::Message) -> Option<(Kind, String)> {
+        match convert(m, "X".into(), false, "a@s.whatsapp.net".into(), String::new(), 1) {
+            Some(Item::New(m)) => Some((m.kind, m.text)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn wrapped_and_new_message_types() {
+        // a document with a caption is wrapped in a future-proof message
+        let mut d = wa::message::DocumentMessage::default();
+        d.file_name = Some("a.pdf".into());
+        d.caption = Some("see this".into());
+        let mut inner = wa::Message::default();
+        inner.document_message = MessageField::some(d);
+        let mut fp = wa::message::FutureProofMessage::default();
+        fp.message = MessageField::some(inner);
+        let mut m = wa::Message::default();
+        m.document_with_caption_message = MessageField::some(fp);
+        assert_eq!(text_of(&m), Some((Kind::Document, "see this".into())));
+
+        // round video notes are videos
+        let mut m = wa::Message::default();
+        m.ptv_message = MessageField::some(wa::message::VideoMessage::default());
+        assert_eq!(text_of(&m).map(|t| t.0), Some(Kind::Video));
+
+        // events show their name
+        let mut e = wa::message::EventMessage::default();
+        e.name = Some("Picnic".into());
+        let mut m = wa::Message::default();
+        m.event_message = MessageField::some(e);
+        assert!(text_of(&m).unwrap().1.contains("Picnic"));
+
+        // the album header is not a message of its own
+        let mut m = wa::Message::default();
+        m.album_message = MessageField::some(wa::message::AlbumMessage::default());
+        assert_eq!(text_of(&m), None);
+    }
+
+    #[test]
+    fn unsupported_types_are_named() {
+        let mut m = wa::Message::default();
+        let mut n = wa::message::NewsletterAdminInviteMessage::default();
+        n.newsletter_name = Some("News".into());
+        m.newsletter_admin_invite_message = MessageField::some(n);
+        let (k, t) = text_of(&m).unwrap();
+        assert_eq!(k, Kind::Other);
+        assert!(t.contains("newsletter"), "{t}");
+    }
+}

@@ -1,0 +1,204 @@
+//! `whatsapp.exe --demo`: made-up chats, to try the UI without linking a phone.
+
+use crate::store::{Chat, Contact, Kind, Media, Msg, Quote, Status, Store};
+
+fn gradient_jpeg(w: u32, h: u32, a: [u8; 3], b: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        let t = (x + y) as f32 / (w + h) as f32;
+        let c = |i: usize| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8;
+        // a sun
+        let (dx, dy) = (x as f32 - w as f32 * 0.7, y as f32 - h as f32 * 0.35);
+        if dx * dx + dy * dy < (h as f32 * 0.14).powi(2) {
+            return image::Rgb([255, 214, 102]);
+        }
+        // hills
+        let hill = h as f32 * (0.72 + 0.08 * ((x as f32 / w as f32) * 6.0).sin());
+        if y as f32 > hill {
+            return image::Rgb([46, 125, 80]);
+        }
+        image::Rgb([c(0), c(1), c(2)])
+    });
+    let mut out = vec![];
+    let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70).encode_image(&img);
+    out
+}
+
+pub fn store() -> Store {
+    let now = chrono::Utc::now().timestamp();
+    let day = 86400;
+    let mut s = Store { me: "972500000000@s.whatsapp.net".into(), my_name: "Me".into(), ..Default::default() };
+    let people = [
+        ("972501111111@s.whatsapp.net", "Dana Levi"),
+        ("972502222222@s.whatsapp.net", "Yossi"),
+        ("972503333333@s.whatsapp.net", "Mom"),
+        ("15551234567@s.whatsapp.net", "Alex Chen"),
+        ("972504444444@s.whatsapp.net", ""),
+        ("972505555555@s.whatsapp.net", "Noa"),
+    ];
+    for (j, n) in people {
+        s.contacts.insert(j.into(), Contact { name: n.into(), push_name: if n.is_empty() { "Ronen".into() } else { String::new() } });
+    }
+    let mut id = 0;
+    let mut mk = |from_me: bool, sender: &str, ago: i64, text: &str| {
+        id += 1;
+        Msg {
+            id: format!("DEMO{id:04}"),
+            from_me,
+            sender: if from_me { String::new() } else { sender.to_string() },
+            ts: now - ago,
+            text: text.to_string(),
+            status: if from_me { Status::Read } else { Status::Read },
+            ..Default::default()
+        }
+    };
+
+    // Dana: a normal conversation with a reply, a reaction and a photo
+    let dana = "972501111111@s.whatsapp.net";
+    let mut c = Chat { id: dana.into(), unread: 2, ..Default::default() };
+    c.upsert(mk(false, dana, day + 3000, "Hey! Are we still on for tomorrow?"));
+    c.upsert(mk(true, "", day + 2900, "Yes! 10:00 at the usual place"));
+    let mut m = mk(false, dana, day + 2800, "Perfect 👍");
+    m.reactions.push(("me".into(), "❤️".into()));
+    c.upsert(m);
+    let mut photo = mk(false, dana, 4000, "Look at this view from the hike");
+    photo.kind = Kind::Image;
+    photo.media = Some(Media { thumb: gradient_jpeg(320, 240, [135, 206, 235], [255, 160, 122]), w: 1600, h: 1200, ..Default::default() });
+    c.upsert(photo);
+    let mut r = mk(true, "", 3500, "Wow, where is that?");
+    r.status = Status::Read;
+    c.upsert(r);
+    let mut q = mk(false, dana, 600, "Near Mitzpe Ramon. We should go together sometime");
+    q.quote = Some(Quote { id: "DEMO0005".into(), sender: s.me.clone(), text: "Wow, where is that?".into() });
+    c.upsert(q);
+    c.upsert(mk(false, dana, 500, "😍"));
+    let mut st = mk(false, dana, 400, "");
+    st.kind = Kind::Sticker;
+    st.media = Some(Media { hash: "demo-3".into(), w: 512, h: 512, ..Default::default() });
+    c.upsert(st);
+    s.chats.insert(dana.into(), c);
+
+    // A group with Hebrew and several senders
+    let g = "120363000000000001@g.us";
+    let mut c = Chat { id: g.into(), name: "משפחה 👨‍👩‍👧‍👦".into(), unread: 5, ..Default::default() };
+    c.upsert(mk(false, "972503333333@s.whatsapp.net", 7200, "מי מגיע לארוחת שישי?"));
+    c.upsert(mk(false, "972502222222@s.whatsapp.net", 7000, "אני! אביא קינוח 🍰"));
+    c.upsert(mk(false, "972504444444@s.whatsapp.net", 6900, "גם אני, נגיע ב-19:30"));
+    let mut mine = mk(true, "", 6000, "מגיע, אביא יין 🍷");
+    mine.reactions.push(("972503333333@s.whatsapp.net".into(), "👍".into()));
+    mine.reactions.push(("972502222222@s.whatsapp.net".into(), "👍".into()));
+    c.upsert(mine);
+    let mut doc = mk(false, "972503333333@s.whatsapp.net", 1500, "");
+    doc.kind = Kind::Document;
+    doc.media = Some(Media { file_name: "Recipe - Grandma's cake.pdf".into(), size: 245_000, ..Default::default() });
+    c.upsert(doc);
+    c.upsert(mk(false, "972503333333@s.whatsapp.net", 1400, "Here is the recipe, mixed English and עברית works too"));
+    s.chats.insert(g.into(), c);
+
+    // Pinned chat with yourself
+    let mut c = Chat { id: s.me.clone(), pinned: now - 30 * day, ..Default::default() };
+    c.upsert(mk(true, "", 2 * day, "Shopping: milk, eggs, bread"));
+    let mut v = mk(true, "", 2 * day - 60, "");
+    v.kind = Kind::Voice;
+    v.media = Some(Media { seconds: 14, ..Default::default() });
+    c.upsert(v);
+    s.chats.insert(s.me.clone(), c);
+
+    // Muted work group
+    let w = "120363000000000002@g.us";
+    let mut c = Chat { id: w.into(), name: "Team Rust 🦀".into(), muted_until: -1, unread: 12, ..Default::default() };
+    c.upsert(mk(false, "15551234567@s.whatsapp.net", 3 * 3600, "Release build is 9 MB and idles at ~30 MB RAM"));
+    c.upsert(mk(true, "", 3 * 3600 - 100, "Nice, no Electron 😎"));
+    c.upsert(mk(false, "972505555555@s.whatsapp.net", 3 * 3600 - 50, "Can we ship it on Friday?"));
+    s.chats.insert(w.into(), c);
+
+    let alex = "15551234567@s.whatsapp.net";
+    let mut c = Chat { id: alex.into(), ..Default::default() };
+    c.upsert(mk(false, alex, 3 * day, "Did you see the PR?"));
+    let mut m = mk(true, "", 3 * day - 300, "Yes, left a few comments. Looks good overall");
+    m.status = Status::Delivered;
+    c.upsert(m);
+    s.chats.insert(alex.into(), c);
+
+    let mom = "972503333333@s.whatsapp.net";
+    let mut c = Chat { id: mom.into(), ..Default::default() };
+    c.upsert(mk(false, mom, 9 * day, "תתקשר כשאתה יכול ❤️"));
+    let mut m = mk(true, "", 9 * day - 100, "בסדר אמא");
+    m.status = Status::Read;
+    c.upsert(m);
+    s.chats.insert(mom.into(), c);
+
+    // more than the phone's 3 pins, pinned on this computer
+    for (id, days) in [(alex, 1), (w, 2), (mom, 3)] {
+        if let Some(c) = s.chats.get_mut(id) {
+            c.local_pin = now - days * day;
+        }
+    }
+    // a hidden chat with unread messages: not listed, never notifies
+    let noa = "972505555555@s.whatsapp.net";
+    let mut c = Chat { id: noa.into(), hidden: true, unread: 3, ..Default::default() };
+    c.upsert(mk(false, noa, 100, "This chat is hidden"));
+    s.chats.insert(noa.into(), c);
+
+    for (i, h) in ["demo-1", "demo-2", "demo-4", "demo-5"].iter().enumerate() {
+        s.stickers.push(crate::store::FavSticker { hash: h.to_string(), proto: vec![], ts: now - i as i64 });
+    }
+
+    let ronen = "972504444444@s.whatsapp.net";
+    let mut c = Chat { id: ronen.into(), archived: true, ..Default::default() };
+    c.upsert(mk(false, ronen, 40 * day, "Thanks for the help!"));
+    s.chats.insert(ronen.into(), c);
+    s
+}
+
+/// `--demo --live`: a stream of fake events (typing, messages, receipts) for chats in the
+/// demo store.
+pub fn live_event(n: u32) -> Vec<crate::net::Net> {
+    use crate::net::{Item, Net};
+    let dana = "972501111111@s.whatsapp.net".to_string();
+    let fam = "120363000000000001@g.us".to_string();
+    let mom = "972503333333@s.whatsapp.net".to_string();
+    let now = chrono::Utc::now().timestamp();
+    let msg = |chat_sender: &str, text: &str| Msg {
+        id: format!("LIVE{n:05}"),
+        sender: chat_sender.to_string(),
+        ts: now,
+        text: text.to_string(),
+        status: Status::Delivered,
+        ..Default::default()
+    };
+    match n % 6 {
+        0 => vec![Net::Typing { chat: dana.clone(), who: dana.clone(), on: true }],
+        1 => vec![Net::Items { items: vec![(dana.clone(), Item::New(msg(&dana, &format!("message number {n} 🙂"))))], live: true }],
+        2 => vec![Net::Typing { chat: fam.clone(), who: mom.clone(), on: true }],
+        3 => vec![Net::Items { items: vec![(fam.clone(), Item::New(msg(&mom, &format!("הודעה מספר {n} in Hebrew and English"))))], live: true }],
+        4 => vec![Net::Receipt { chat: dana.clone(), ids: vec!["DEMO0005".into()], status: Status::Read }],
+        _ => vec![Net::Items { items: vec![(mom.clone(), Item::New(msg(&mom, "📷")))], live: true }],
+    }
+}
+
+/// Made-up sticker art for `--demo`: a round face in a color picked by the hash.
+pub fn sticker_image(hash: &str) -> Option<egui::ColorImage> {
+    let n: usize = hash.trim_start_matches("demo-").parse().ok()?;
+    let colors = [[255, 196, 0], [255, 112, 67], [102, 187, 106], [66, 165, 245], [171, 71, 188], [255, 202, 40]];
+    let c = colors[n % colors.len()];
+    let size = 128usize;
+    let mut px = vec![egui::Color32::TRANSPARENT; size * size];
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = (x as f32 - 64.0, y as f32 - 64.0);
+            let d = (fx * fx + fy * fy).sqrt();
+            let eye = |ex: f32| ((x as f32 - ex).powi(2) + (y as f32 - 50.0).powi(2)).sqrt() < 8.0;
+            let smile = d > 30.0 && d < 38.0 && fy > 8.0;
+            px[y * size + x] = if d > 60.0 {
+                egui::Color32::TRANSPARENT
+            } else if d > 56.0 {
+                egui::Color32::WHITE
+            } else if eye(46.0) || eye(82.0) || smile {
+                egui::Color32::from_rgb(60, 40, 20)
+            } else {
+                egui::Color32::from_rgb(c[0], c[1], c[2])
+            };
+        }
+    }
+    Some(egui::ColorImage::new([size, size], px))
+}

@@ -1,0 +1,181 @@
+//! Small Windows bits: file picker, notifications ("toasts"), single instance.
+
+use windows::Data::Xml::Dom::XmlDocument;
+use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+use windows::core::HSTRING;
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindow, ShowWindow};
+
+pub const TITLE: &str = "WhatsApp-rs";
+const AUMID: &str = "whatsapp-rs.Messages";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Picks files with the standard Windows "Open" dialog (blocking; call off the UI thread).
+/// Our own top-level window (as an integer, so it can cross threads), or 0.
+pub fn own_window() -> usize {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible};
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid == std::process::id() && IsWindowVisible(h) != 0 {
+                *(out as *mut usize) = h as usize;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut found = 0usize;
+    unsafe {
+        EnumWindows(Some(each), &mut found as *mut usize as LPARAM);
+    }
+    found
+}
+
+/// The Open dialog, owned by `owner` (from [`own_window`]) so it opens on top of the app
+/// instead of somewhere behind it.
+pub fn pick_files(owner: usize) -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut buf = vec![0u16; 32768];
+    let filter: Vec<u16> = "All files\0*.*\0Photos\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0Documents\0*.pdf;*.doc;*.docx;*.xls;*.xlsx;*.ppt;*.pptx;*.txt;*.zip\0\0"
+        .encode_utf16()
+        .collect();
+    let title = wide("Send files");
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner as _;
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return vec![];
+        }
+    }
+    // single file: "C:\dir\file.txt\0"; several: "C:\dir\0a.txt\0b.txt\0\0"
+    let parts: Vec<String> = buf.split(|&c| c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
+    match parts.len() {
+        0 => vec![],
+        1 => vec![parts[0].clone().into()],
+        _ => {
+            let dir = std::path::PathBuf::from(&parts[0]);
+            parts[1..].iter().map(|f| dir.join(f)).collect()
+        }
+    }
+}
+
+fn set(key: &str, name: Option<&str>, value: &str) {
+    let k = wide(key);
+    let n = name.map(wide);
+    let v = wide(value);
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            k.as_ptr(),
+            n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+            REG_SZ,
+            v.as_ptr() as *const _,
+            (v.len() * 2) as u32,
+        );
+    }
+}
+
+/// Registers the notification identity (name + icon) and the `whatsapprs:` link that brings
+/// the window back when a notification is clicked.
+pub fn register_notifications() {
+    let icon = crate::store::data_dir().join("icon.png");
+    if !icon.exists() {
+        let (rgba, w, h) = crate::icon::rgba(128);
+        let _ = std::fs::write(&icon, crate::icon::png(&rgba, w, h));
+    }
+    let key = format!(r"Software\Classes\AppUserModelId\{AUMID}");
+    set(&key, Some("DisplayName"), TITLE);
+    set(&key, Some("IconUri"), &icon.to_string_lossy());
+    if let Ok(exe) = std::env::current_exe() {
+        set(r"Software\Classes\whatsapprs", None, "URL:WhatsApp (Rust)");
+        set(r"Software\Classes\whatsapprs", Some("URL Protocol"), "");
+        set(r"Software\Classes\whatsapprs\shell\open\command", None, &format!("\"{}\" \"%1\"", exe.display()));
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// Shows a message notification. `tag` groups notifications per chat (a newer one replaces
+/// the older one from the same chat).
+pub fn notify(title: &str, body: &str, tag: &str, sound: bool) {
+    let mut x = String::new();
+    x += r#"<toast activationType="protocol" launch="whatsapprs:open">"#;
+    x += r#"<visual><binding template="ToastGeneric">"#;
+    x += &format!("<text>{}</text>", esc(title));
+    x += &format!("<text>{}</text>", esc(body));
+    x += "</binding></visual>";
+    if !sound {
+        x += r#"<audio silent="true"/>"#;
+    }
+    x += "</toast>";
+    let r: windows::core::Result<()> = (|| {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(x))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric()).take(60).collect();
+        toast.SetTag(&HSTRING::from(tag))?;
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&toast)
+    })();
+    let _ = r;
+}
+
+/// The open window; its title may start with an unread count, "(3) WhatsApp-rs".
+fn find_main_window() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowTextW};
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+        let mut buf = [0u16; 256];
+        unsafe {
+            let n = GetClassNameW(h, buf.as_mut_ptr(), 256);
+            if String::from_utf16_lossy(&buf[..n.max(0) as usize]) != "Window Class" {
+                return 1;
+            }
+            let n = GetWindowTextW(h, buf.as_mut_ptr(), 256);
+            let t = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            if t == TITLE || (t.starts_with('(') && t.ends_with(&format!(") {TITLE}"))) {
+                *(out as *mut HWND) = h;
+                return 0;
+            }
+        }
+        1
+    }
+    let mut found: HWND = std::ptr::null_mut();
+    unsafe {
+        EnumWindows(Some(each), &mut found as *mut HWND as LPARAM);
+    }
+    found
+}
+
+/// Single-instance guard. Returns false if another window is already open (and brings that
+/// one to the front).
+pub fn claim_main_instance() -> bool {
+    unsafe {
+        let name = wide("whatsapp-rs-main-window");
+        // the handle is deliberately never closed: it lives as long as the process
+        let _ = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            let h = find_main_window();
+            if !h.is_null() {
+                ShowWindow(h, SW_RESTORE);
+                SetForegroundWindow(h);
+            }
+            return false;
+        }
+        true
+    }
+}
