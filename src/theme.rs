@@ -153,6 +153,10 @@ fn read_first(names: &[&str]) -> Option<Vec<u8>> {
 /// Uses the fonts Windows already has (Segoe UI, Segoe Fluent Icons, Segoe UI Emoji) instead
 /// of bundling any.
 pub fn setup_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+pub fn font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::empty();
     let regular = read_first(&["segoeui.ttf", "arial.ttf", "tahoma.ttf"]);
     let semibold = read_first(&["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"]);
@@ -184,7 +188,7 @@ pub fn setup_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Proportional, prop.clone());
     fonts.families.insert(FontFamily::Monospace, prop);
     fonts.families.insert(FontFamily::Name("bold".into()), boldf);
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 pub fn setup_style(ctx: &egui::Context) {

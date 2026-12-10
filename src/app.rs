@@ -144,6 +144,8 @@ pub struct App {
     shown: usize,
     typing_sent: Option<(String, Instant)>,
     emoji_open: bool,
+    /// Rows the message box needed last frame (it grows with them, up to 6).
+    composer_rows: usize,
     /// The picker shows stickers instead of emoji.
     sticker_tab: bool,
     /// Sections of the sticker picker, built when it opens.
@@ -355,6 +357,11 @@ impl App {
             let q = q.to_lowercase();
             store.chats.values().find(|c| store.chat_name(c).to_lowercase().contains(&q)).map(|c| c.id.clone())
         });
+        // `--demo --open <chat> --draft <text>` (a literal `\n` = new line): a pre-filled message box, for testing
+        let drafts = match (demo, &open, args.iter().position(|a| a == "--draft").and_then(|i| args.get(i + 1))) {
+            (true, Some(c), Some(d)) => HashMap::from([(c.clone(), d.replace(r"\n", "\n"))]),
+            _ => HashMap::new(),
+        };
         App {
             conn,
             tx,
@@ -379,7 +386,7 @@ impl App {
             scroll_to: None,
             last_view_h: 0.0,
             jump: None,
-            drafts: HashMap::new(),
+            drafts,
             reply_to: None,
             editing: None,
             avatars: HashMap::new(),
@@ -393,6 +400,7 @@ impl App {
             shown: 120,
             typing_sent: None,
             emoji_open: std::env::args().any(|a| a == "--stickers"),
+            composer_rows: 1,
             sticker_tab: std::env::args().any(|a| a == "--stickers"),
             sticker_list: None,
             sticker_fetching: HashSet::new(),
@@ -1587,7 +1595,7 @@ impl App {
         ui.painter().rect_filled(sb, 19.0, pal.field);
         ui.painter().text(pos2(sb.left() + 20.0, sb.center().y), Align2::CENTER_CENTER, icon::SEARCH, font(14.0), pal.dim);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sb.left() + 40.0, sb.top() + 4.0), pos2(sb.right() - 30.0, sb.bottom() - 4.0))));
-        let r = bidi::text_edit(&mut child, &mut self.search, font(15.0), false, "search", |t| {
+        let (r, _) = bidi::text_edit(&mut child, &mut self.search, font(15.0), false, "search", |t| {
             t.frame(egui::Frame::NONE).hint_text("Search or start a new chat").desired_width(f32::INFINITY).margin(vec2(0.0, 5.0))
         });
         if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -1995,7 +2003,8 @@ impl App {
 
         // composer (bottom up)
         let extra = if self.reply_to.is_some() || self.editing.is_some() { 64.0 } else { 0.0 };
-        let draft_lines = self.drafts.get(&id).map_or(1, |d| d.lines().count().max(1) + usize::from(d.ends_with('\n'))).min(6);
+        // the composer's laid-out rows (wrapped lines too) from the last frame
+        let draft_lines = if self.drafts.get(&id).is_some_and(|d| !d.is_empty()) { self.composer_rows.clamp(1, 6) } else { 1 };
         let comp_h = 62.0 + (draft_lines as f32 - 1.0) * 20.0;
         let comp = Rect::from_min_max(pos2(rect.left(), rect.bottom() - comp_h - extra), rect.max);
         let msgs = Rect::from_min_max(pos2(rect.left(), head.bottom() + 1.0), pos2(rect.right(), comp.top()));
@@ -2624,9 +2633,20 @@ impl App {
             });
         }
         let before = draft.clone();
-        let resp = bidi::text_edit(&mut child, draft, font(15.0), true, "composer", |t| {
-            t.frame(egui::Frame::NONE).hint_text("Type a message").desired_width(f32::INFINITY).desired_rows(1).margin(vec2(0.0, 8.0))
-        });
+        // scrolls once the text is taller than the box (the box grows up to 6 rows)
+        let (resp, rows) = egui::ScrollArea::vertical()
+            .id_salt("composer-scroll")
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                bidi::text_edit(ui, draft, font(15.0), true, "composer", |t| {
+                    t.frame(egui::Frame::NONE).hint_text("Type a message").desired_width(f32::INFINITY).desired_rows(1).margin(vec2(0.0, 8.0))
+                })
+            })
+            .inner;
+        if rows != self.composer_rows {
+            self.composer_rows = rows;
+            ui.ctx().request_repaint();
+        }
         let changed = *draft != before;
         let empty = draft.trim().is_empty();
         if self.focus_composer {

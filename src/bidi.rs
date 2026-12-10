@@ -15,6 +15,7 @@ use egui::text::{LayoutJob, TextWrapping};
 use egui::{Align, Color32, FontId, Galley, Painter, TextFormat};
 use std::sync::Arc;
 use unicode_bidi::BidiInfo;
+use unicode_segmentation::UnicodeSegmentation;
 
 fn is_rtl_char(c: char) -> bool {
     matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
@@ -51,6 +52,66 @@ fn mirror(c: char) -> char {
     }
 }
 
+/// Reverses a neutral run for RTL display, keeping every grapheme cluster (emoji with
+/// variation selectors, skin tones, ZWJ sequences, flags) intact.
+fn reverse(s: &str) -> String {
+    s.graphemes(true).rev().map(|g| {
+        let mut c = g.chars();
+        match (c.next(), c.next()) {
+            (Some(ch), None) => mirror(ch).to_string(),
+            _ => g.to_string(),
+        }
+    }).collect()
+}
+
+/// Emoji and other symbols that come from a fallback font (Segoe UI Emoji / Symbol).
+fn is_symbol(g: &str) -> bool {
+    g.chars().any(|c| matches!(c as u32, 0x2190..=0x2BFF | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x1F000..=0x1FAFF | 0xFE0F | 0x200D))
+}
+
+/// Appends one directional run (in logical order) so it comes out in visual order.
+///
+/// egui splits a section wherever the font changes (an emoji inside Hebrew text) and lays
+/// those pieces out left to right, reversing only the text inside each piece. So an RTL run
+/// is split at every emoji here, and its pieces are pushed right-to-left ourselves: a piece
+/// with Hebrew letters as is (the shaper reverses it), any other piece reversed by hand.
+fn push_run(job: &mut LayoutJob, s: &str, rtl: bool, fmt: &TextFormat) {
+    if !rtl {
+        push(job, s, fmt);
+        return;
+    }
+    let mut pieces: Vec<String> = vec![];
+    let mut cur = String::new();
+    for g in s.graphemes(true) {
+        if is_symbol(g) {
+            if !cur.is_empty() {
+                pieces.push(std::mem::take(&mut cur));
+            }
+            pieces.push(g.to_string());
+        } else {
+            cur.push_str(g);
+        }
+    }
+    if !cur.is_empty() {
+        pieces.push(cur);
+    }
+    for p in pieces.iter().rev() {
+        if has_rtl(p) { push(job, p, fmt) } else { push(job, &reverse(p), fmt) }
+    }
+}
+
+/// Char indices where grapheme clusters start, plus the total char count.
+fn boundaries(text: &str) -> Vec<usize> {
+    let mut v = vec![];
+    let mut n = 0;
+    for g in text.graphemes(true) {
+        v.push(n);
+        n += g.chars().count();
+    }
+    v.push(n);
+    v
+}
+
 /// Appends a section without merging it into the previous one. `LayoutJob::append` merges
 /// sections with equal formats, which would glue the directional runs back into one shaping
 /// run (whose direction harfrust would then guess wrongly).
@@ -78,12 +139,7 @@ fn append_line(job: &mut LayoutJob, line: &str, fmt: &TextFormat, rtl: bool) {
     let (levels, runs) = info.visual_runs(para, para.range.clone());
     for run in runs {
         let s = &line[run.clone()];
-        if levels[run.start].is_rtl() && !has_rtl(s) {
-            let rev: String = s.chars().rev().map(mirror).collect();
-            push(job, &rev, fmt);
-        } else {
-            push(job, s, fmt);
-        }
+        push_run(job, s, levels[run.start].is_rtl(), fmt);
     }
 }
 
@@ -237,12 +293,7 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
         let runs = line_runs(t, *rtl);
         for (r, is_rtl) in &runs {
             let s = &t[r.clone()];
-            if *is_rtl && !has_rtl(s) {
-                let rev: String = s.chars().rev().map(mirror).collect();
-                push(&mut job, &rev, &fmt);
-            } else {
-                push(&mut job, s, &fmt);
-            }
+            push_run(&mut job, s, *is_rtl, &fmt);
         }
         all_runs.push(runs);
     }
@@ -274,15 +325,24 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
         for (r, is_rtl) in &all_runs[i] {
             let s = &t[r.clone()];
             let run_w = measure(s);
-            let ws: Vec<f32> = s.chars().map(|c| measure(&c.to_string())).collect();
-            let sum: f32 = ws.iter().sum();
+            // one width per grapheme cluster: an emoji made of several chars is one glyph, and
+            // its trailing chars get zero width at the cluster's far edge
+            let gs: Vec<(&str, f32)> = s.graphemes(true).map(|g| (g, measure(g))).collect();
+            let sum: f32 = gs.iter().map(|g| g.1).sum();
             let k = if sum > 0.0 { run_w / sum } else { 1.0 };
-            let first = byte_to_char[r.start];
+            let mut ci = byte_to_char[r.start];
             let mut acc = 0.0;
-            for (j, w) in ws.iter().enumerate() {
+            for (g, w) in gs {
                 let w = w * k;
                 let left = if *is_rtl { x + run_w - acc - w } else { x + acc };
-                geo[first + j] = (left, w, *is_rtl);
+                for (j, _) in g.chars().enumerate() {
+                    geo[ci] = match (j, *is_rtl) {
+                        (0, _) => (left, w, *is_rtl),
+                        (_, true) => (left, 0.0, true),
+                        (_, false) => (left + w, 0.0, false),
+                    };
+                    ci += 1;
+                }
                 acc += w;
             }
             x += run_w;
@@ -293,6 +353,21 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
         right = right.max(placed.pos.x + content_w);
         placed.ends_with_newline = *newline;
         let row = Arc::make_mut(&mut placed.row);
+        // The glyph list is replaced below, so the painter can no longer tell which vertices
+        // belong to color emoji (and would tint them with the text color): bake their color now.
+        let colored: Vec<usize> = row
+            .visuals
+            .glyph_vertex_range
+            .clone()
+            .filter(|&v| {
+                let gi = row.glyphs.partition_point(|g| g.first_vertex as usize <= v);
+                gi.checked_sub(1).and_then(|gi| row.glyphs.get(gi)).is_some_and(|g| g.is_color && !g.uv_rect.is_nothing())
+            })
+            .collect();
+        for v in colored {
+            let vx = &mut row.visuals.mesh.vertices[v];
+            vx.color = Color32::from_white_alpha(vx.color.a());
+        }
         if let Some(template) = row.glyphs.first().copied() {
             let vend = row.visuals.glyph_vertex_range.end as u32;
             row.glyphs = geo
@@ -350,8 +425,70 @@ fn cursor_at(g: &Galley, p: egui::Vec2) -> usize {
     best.1
 }
 
+/// Backspace / Delete next to an emoji made of several chars (❤️, 👍🏽, 👨‍👩‍👧) removes the whole
+/// emoji: egui removes one char per key press, leaving invisible pieces behind.
+fn delete_clusters(ui: &egui::Ui, id: egui::Id, text: &mut String) {
+    let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) else { return };
+    let Some(range) = st.cursor.char_range() else { return };
+    if range.primary.index != range.secondary.index {
+        return;
+    }
+    let at = range.primary.index.0;
+    let bounds = boundaries(text);
+    let mut done = false;
+    ui.input_mut(|i| {
+        i.events.retain(|e| {
+            let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+            if done || !modifiers.is_none() || !matches!(key, egui::Key::Backspace | egui::Key::Delete) {
+                return true;
+            }
+            let span = if *key == egui::Key::Backspace {
+                bounds.iter().rev().find(|&&b| b < at).map(|&b| b..at)
+            } else {
+                bounds.iter().find(|&&b| b > at).map(|&b| at..b)
+            };
+            let Some(span) = span.filter(|s| s.len() > 1) else { return true };
+            let start = text.char_indices().nth(span.start).map_or(text.len(), |(b, _)| b);
+            let end = text.char_indices().nth(span.end).map_or(text.len(), |(b, _)| b);
+            text.replace_range(start..end, "");
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(span.start))));
+            done = true;
+            false
+        });
+    });
+    if done {
+        st.store(ui.ctx(), id);
+    }
+}
+
+/// Moves a cursor that ended up inside an emoji to the emoji's edge, in the direction it moved.
+fn snap_cursor(ui: &egui::Ui, id: egui::Id, text: &str, before: Option<usize>) {
+    let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) else { return };
+    let Some(mut range) = st.cursor.char_range() else { return };
+    let bounds = boundaries(text);
+    let snap = |i: usize| -> usize {
+        if bounds.binary_search(&i).is_ok() {
+            return i;
+        }
+        if before.is_some_and(|b| i < b) {
+            bounds.iter().rev().find(|&&b| b < i).copied().unwrap_or(0)
+        } else {
+            bounds.iter().find(|&&b| b > i).copied().unwrap_or(i)
+        }
+    };
+    let (p, s) = (snap(range.primary.index.0), snap(range.secondary.index.0));
+    if p != range.primary.index.0 || s != range.secondary.index.0 {
+        range.primary = egui::text::CCursor::new(p);
+        range.secondary = egui::text::CCursor::new(s);
+        st.cursor.set_char_range(Some(range));
+        st.store(ui.ctx(), id);
+        ui.ctx().request_repaint();
+    }
+}
+
 /// A text box that handles Hebrew / mixed text: shows it in the right order, places the cursor
-/// where you click, and makes ←/→ move visually in right-to-left text.
+/// where you click, and makes ←/→ move visually in right-to-left text. Emoji count as one
+/// character for the cursor and for deleting. Also returns the number of laid-out rows.
 pub fn text_edit(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -359,9 +496,14 @@ pub fn text_edit(
     multiline: bool,
     salt: &str,
     cfg: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
-) -> egui::Response {
+) -> (egui::Response, usize) {
     let id = ui.make_persistent_id(("bidi_edit", salt));
-    if starts_rtl(text) && ui.memory(|m| m.has_focus(id)) {
+    let focused = ui.memory(|m| m.has_focus(id));
+    if focused {
+        delete_clusters(ui, id, text);
+    }
+    let before = egui::TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0);
+    if starts_rtl(text) && focused {
         ui.input_mut(|i| {
             for e in &mut i.events {
                 if let egui::Event::Key { key, .. } = e {
@@ -387,7 +529,8 @@ pub fn text_edit(
             ui.ctx().request_repaint();
         }
     }
-    out.response.response
+    snap_cursor(ui, id, text, before);
+    (out.response.response, out.galley.rows.len())
 }
 
 #[cfg(test)]
@@ -411,4 +554,19 @@ mod tests {
         assert_eq!(r, vec!["Lunch at ", "בית קפה", " today"]);
         assert_eq!(runs("plain", false), vec!["plain"]);
     }
+
+    #[test]
+    fn emoji_stay_whole() {
+        // ❤️ is two chars, 👍🏽 two, 👨‍👩‍👧 five: each is one cursor step
+        assert_eq!(boundaries("a❤️👍🏽👨‍👩‍👧"), vec![0, 1, 3, 5, 10]);
+        // reversing a neutral run keeps every emoji's chars in order, and mirrors brackets
+        assert_eq!(reverse(" ❤️ (👍🏽)"), "(👍🏽) ❤️ ");
+        // an emoji at the end of a Hebrew sentence isn't split apart
+        let r = runs("שלום ❤️", true).concat();
+        assert!(r.contains("❤️"), "{r:?}");
+        // emoji inside Hebrew are their own pieces, in visual (right-to-left) order: egui only
+        // reverses text within a piece, and splits pieces at every font change
+        assert_eq!(runs("שלום לכולם ❤️ מה נשמע? 👍🏽", true), vec!["👍🏽", " מה נשמע? ", "❤️", "שלום לכולם "]);
+    }
 }
+

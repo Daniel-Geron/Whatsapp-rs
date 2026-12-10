@@ -40,7 +40,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **Unread count in the window title**, e.g. *(3) WhatsApp* (muted, archived and hidden chats don't count).
 - **More message types:** events, group invitations, scheduled calls, round video messages, photos sent as an album, documents with a caption, business messages with buttons. Anything still unsupported says what type it is.
 - **History sync:** your recent chats and messages come from the phone when you link.
-- **Conversations:** bubbles with the time and ✓ / ✓✓ / blue ✓✓ ticks, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, links (Ctrl+click or right-click → Open link).
+- **Conversations:** bubbles with the time and ✓ / ✓✓ / blue ✓✓ ticks, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, color emoji (also inside Hebrew/Arabic text), links (Ctrl+click or right-click → Open link).
 - **Right-to-left text:** Hebrew and Arabic are right-aligned, and mixed Hebrew/English lines are in the right order.
 - **Send:** text (Enter sends, Shift+Enter adds a line), emoji picker, **reply** (double-click a message or right-click → Reply), **react**, **edit** (your messages, 15 minutes), **delete for everyone**, and **photos and files**: the **+** button, **Ctrl+V** (a copied image or screenshot, or files copied in Explorer) or **drag and drop** onto the window. A preview opens first, where you can add a caption; Enter sends. Photos go as photos, anything else as a document.
 - **Media:** photo, video and sticker previews in the chat; click a photo to open it full size; documents, voice messages, audio and videos are downloaded to your *Downloads* folder and opened.
@@ -87,7 +87,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 
 - **UI:** egui, an immediate-mode GUI. It repaints only when something changes.
 - **Rendering:** `src/raster.rs` is a small CPU triangle rasterizer that draws egui's meshes into the window through GDI ([softbuffer](https://github.com/rust-windowing/softbuffer)). No OpenGL, Direct3D or WebView is loaded.
-- **Fonts:** Segoe UI, Segoe UI Emoji and Segoe Fluent Icons come from `C:\Windows\Fonts` instead of being bundled. Emoji are drawn in one color, because egui doesn't draw color fonts.
+- **Fonts:** Segoe UI, Segoe UI Emoji and Segoe Fluent Icons come from `C:\Windows\Fonts` instead of being bundled. Emoji are drawn **in color** from Segoe UI Emoji (egui's `color_fonts` feature).
 - **Network:** `whatsapp-rust` on a two-thread Tokio runtime. History sync is decoded off the UI thread.
 - **Messages:** only the newest 120 messages of the open chat are laid out ("Load earlier messages" shows more), and only visible chat list rows are drawn.
 

@@ -12,6 +12,9 @@ path = "src/main.rs"
 [dependencies]
 # GUI: egui rendered on the CPU into a plain Win32 window (winit + softbuffer/GDI), like gcal-rs.
 egui = { version = "0.38", default-features = false }
+# color emoji (Segoe UI Emoji's COLR glyphs)
+epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
+unicode-segmentation = "1.13"
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", default-features = false }
