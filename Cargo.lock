@@ -4120,8 +4120,6 @@ dependencies = [
 [[package]]
 name = "whatsapp-rust"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "204a05d308aa7fc32e53ae4f0ffddce5e4c0722d6676eeb76375b066842e1dd6"
 dependencies = [
  "async-channel",
  "async-lock",

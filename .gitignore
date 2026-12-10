@@ -4,3 +4,4 @@
 chats.json
 settings.json
 *.exe
+/vendor

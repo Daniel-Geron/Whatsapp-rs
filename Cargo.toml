@@ -40,6 +40,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading", "Win32_Security", "Win32_UI_Controls_Dialogs", "Win32_Media_Multimedia", "Win32_Media_Audio"] }
 windows = { version = "0.62", default-features = false, features = ["std", "Data_Xml_Dom", "UI_Notifications", "Foundation"] }
 
+# whatsapp-rust plus patches/whatsapp-rust-pdo.rs; build.ps1 makes vendor/ from the published crate.
+[patch.crates-io]
+whatsapp-rust = { path = "vendor/whatsapp-rust-0.8.0" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

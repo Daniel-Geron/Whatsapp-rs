@@ -20,6 +20,9 @@ fn main() {
     if !demo && !sys::claim_main_instance() {
         return; // already open; it was brought to the front
     }
+    if !demo {
+        FileLog::install();
+    }
     let (rgba, width, height) = icon::rgba(64);
     let viewport = egui::ViewportBuilder::default()
         .with_title(sys::TITLE)
@@ -30,4 +33,33 @@ fn main() {
     if let Err(e) = backend::run(viewport, move |ctx| app::App::new(ctx, demo)) {
         eprintln!("{e}");
     }
+}
+
+/// This app's warnings and errors, in whatsapp.log next to the session (a fresh file each
+/// run), so a failure that only shows as "didn't work" in the UI leaves a reason behind.
+struct FileLog(std::sync::Mutex<std::fs::File>);
+
+impl FileLog {
+    fn install() {
+        let Ok(f) = std::fs::File::create(store::data_dir().join("whatsapp.log")) else { return };
+        if log::set_boxed_logger(Box::new(FileLog(std::sync::Mutex::new(f)))).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+    }
+}
+
+impl log::Log for FileLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn && m.target().starts_with("whatsapp_rs")
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            use std::io::Write;
+            let t = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            if let Ok(mut f) = self.0.lock() {
+                let _ = writeln!(f, "{t} {} {}", r.level(), r.args());
+            }
+        }
+    }
+    fn flush(&self) {}
 }

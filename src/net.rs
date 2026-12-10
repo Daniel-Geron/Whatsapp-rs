@@ -30,6 +30,9 @@ pub enum Net {
     PushName { jid: String, name: String },
     /// A sticker finished downloading into the sticker cache (or failed).
     StickerFile { hash: String, ok: bool },
+    /// The phone uploaded a sticker again (asked for after every copy of it failed):
+    /// a fresh encoded sticker message to download it from.
+    StickerReuploaded { hash: String, proto: Vec<u8> },
     /// A sticker was favorited or unfavorited on the phone.
     FavSticker { hash: String, proto: Vec<u8>, ts: i64, on: bool },
     /// The phone's favorite stickers were fetched.
@@ -398,6 +401,18 @@ impl Conn {
             }
             if !ok {
                 log::warn!("sticker {hash}: {err}");
+                // Favorites synced from the phone often have an expired link and no message
+                // to re-upload them from. Ask the phone itself, once per sticker per run;
+                // its answer comes back as Net::StickerReuploaded.
+                static ASKED: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+                let first = ASKED.lock().map(|mut a| a.get_or_insert_default().insert(hash.clone())).unwrap_or(false);
+                if let (true, Some(sha)) = (first, unhex(&hash)) {
+                    use base64::Engine;
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(sha);
+                    if let Err(e) = client.request_sticker_reupload(&[b64]).await {
+                        log::warn!("sticker {hash}: asking the phone to re-upload it: {e}");
+                    }
+                }
             }
             let _ = tx.send(Net::StickerFile { hash, ok });
             wake();
@@ -971,6 +986,9 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
             let mut items = vec![];
             for m in batch.iter() {
                 let src = &m.info.source;
+                if src.is_from_me {
+                    reuploaded_stickers(&m.message, &emit);
+                }
                 let mut chat = jid_str(&src.chat);
                 // learn LID <-> phone pairs, so one person is one chat
                 for (a, b) in [(Some(&src.sender), src.sender_alt.as_ref()), (src.recipient.as_ref(), src.recipient_alt.as_ref())] {
@@ -1345,6 +1363,22 @@ async fn fetch_one(client: &Arc<Client>, src: &StickerSource) -> Result<Vec<u8>,
         Ok(_) => Err(format!("{first}; the phone couldn't re-upload it")),
         Err(e) => Err(format!("{first}; re-upload: {e}")),
     }
+}
+
+/// Fresh copies of stickers in our phone's answer to `request_sticker_reupload`.
+fn reuploaded_stickers(msg: &wa::Message, emit: &impl Fn(Net)) {
+    let Some(r) = msg.protocol_message.as_option().and_then(|p| p.peer_data_operation_request_response_message.as_option()) else { return };
+    for res in &r.peer_data_operation_result {
+        let Some(s) = res.sticker_message.as_option() else { continue };
+        let Some(sha) = s.file_sha256.as_ref().filter(|h| h.len() == 32) else { continue };
+        let mut m = wa::Message::default();
+        m.sticker_message = MessageField::some(s.clone());
+        emit(Net::StickerReuploaded { hash: hex(sha), proto: m.encode_to_vec() });
+    }
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len()).step_by(2).map(|i| s.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect()
 }
 
 fn hex(b: &[u8]) -> String {

@@ -172,6 +172,8 @@ pub struct App {
     /// Sections of the sticker picker, built when it opens.
     sticker_list: Option<Vec<(&'static str, Vec<StickerRef>)>>,
     sticker_fetching: HashSet<String>,
+    /// Stickers the phone uploaded again this run (hash -> fresh encoded message).
+    sticker_fresh: HashMap<String, Vec<u8>>,
     /// Sticker hash → the messages it appears in (time, chat, index), rebuilt every 30 s.
     sticker_index: Option<(Instant, HashMap<String, Vec<(i64, String, usize)>>)>,
     pal: Pal,
@@ -475,6 +477,7 @@ impl App {
             sticker_tab: std::env::args().any(|a| a == "--stickers"),
             sticker_list: None,
             sticker_fetching: HashSet::new(),
+            sticker_fresh: HashMap::new(),
             sticker_index: None,
             pal: theme::pal(true),
             groups_fetched: false,
@@ -812,6 +815,17 @@ impl App {
                     self.sticker_fetching.remove(&hash);
                     self.thumbs.remove(&format!("stk/{hash}"));
                 }
+            }
+            Net::StickerReuploaded { hash, proto } => {
+                // the phone uploaded it again: try once more, from the fresh copy first
+                if let Some(f) = self.store.stickers.iter_mut().find(|f| f.hash == hash) {
+                    f.proto = proto.clone();
+                    self.store.dirty = true;
+                    self.sticker_list = None;
+                }
+                self.sticker_fresh.insert(hash.clone(), proto);
+                self.sticker_fetching.remove(&hash);
+                self.thumbs.remove(&format!("stk/{hash}"));
             }
             Net::FavSticker { hash, proto, ts, on } => {
                 if self.store.set_favorite(&hash, proto, ts, on) {
@@ -1561,6 +1575,9 @@ impl App {
             self.sticker_index = Some((Instant::now(), idx));
         }
         let mut out = vec![];
+        if let Some(p) = self.sticker_fresh.get(hash).filter(|p| p.as_slice() != proto) {
+            out.push(crate::net::StickerSource { proto: p.clone(), origin: None });
+        }
         if !proto.is_empty() {
             out.push(crate::net::StickerSource { proto: proto.to_vec(), origin: None });
         }
