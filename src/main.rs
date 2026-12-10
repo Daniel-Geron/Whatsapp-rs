@@ -2,6 +2,7 @@
 #![allow(deprecated)]
 
 mod app;
+mod audio;
 mod backend;
 mod bidi;
 mod demo;

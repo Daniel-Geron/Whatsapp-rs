@@ -35,6 +35,16 @@ pub mod icon {
     pub const CLOCK: &str = "\u{E823}";
     pub const PEOPLE: &str = "\u{E716}";
     pub const OPEN: &str = "\u{E8A7}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const STAR: &str = "\u{E734}";
+    pub const STAR_FILL: &str = "\u{E735}";
+    pub const FORWARD: &str = "\u{E72A}";
+    pub const BLOCK: &str = "\u{E8F8}";
+    pub const EXIT: &str = "\u{E7E8}";
+    pub const CHECK: &str = "\u{E73E}";
+    pub const TIMER: &str = "\u{E916}";
+    pub const ADD_PERSON: &str = "\u{E8FA}";
+    pub const POLL: &str = "\u{E9D2}";
 }
 
 #[derive(Clone, Copy)]

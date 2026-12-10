@@ -43,7 +43,43 @@ pub enum Net {
     Avatar { jid: String, bytes: Option<Vec<u8>> },
     /// Full-size image bytes for the viewer.
     Image { chat: String, id: String, result: Result<Vec<u8>, String> },
+    /// A voice / audio message, downloaded and decoded for playing.
+    Audio { chat: String, id: String, result: Result<crate::audio::Pcm, String> },
+    /// About / group details for the info panel.
+    Info { chat: String, info: ChatInfo },
+    /// A group we created (id, subject).
+    GroupCreated { jid: String, subject: String },
     Error(String),
+}
+
+/// What the contact / group info panel shows beyond the store.
+#[derive(Clone, Default, Debug)]
+pub struct ChatInfo {
+    /// The contact's "about" text.
+    pub about: String,
+    pub description: String,
+    /// Group members: (jid, admin).
+    pub members: Vec<(String, bool)>,
+    /// Disappearing messages timer (seconds, 0 = off), when the server says.
+    pub ephemeral: Option<u32>,
+    pub blocked: bool,
+    /// Group creation time (unix secs).
+    pub created: i64,
+}
+
+/// Something done to a chat (synced to the phone where WhatsApp syncs it).
+#[derive(Clone, Debug)]
+pub enum ChatAct {
+    Archive(bool),
+    /// Mute forever / unmute.
+    Mute(bool),
+    Block(bool),
+    Leave,
+    Add(Vec<String>),
+    Remove(String),
+    /// Disappearing messages timer in seconds (0 = off).
+    Ephemeral(u32),
+    Star { id: String, sender: String, from_me: bool, on: bool },
 }
 
 pub enum Meta {
@@ -58,6 +94,10 @@ pub enum Item {
     React { target: String, who: String, emoji: String },
     Edit { target: String, text: String },
     Revoke { target: String },
+    /// An encrypted poll vote: (poll id, voter, payload, iv). Decrypted with the poll's secret.
+    PollVote { target: String, voter: String, payload: Vec<u8>, iv: Vec<u8> },
+    /// A poll vote as option hashes (SHA-256 of the option names).
+    PollChoice { target: String, voter: String, hashes: Vec<Vec<u8>> },
 }
 
 #[derive(Default)]
@@ -485,6 +525,266 @@ impl Conn {
         });
     }
 
+    /// About text / group members and settings, for the info panel.
+    pub fn chat_info(&self, chat: String) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            for n in load_info(&client, &chat).await {
+                let _ = tx.send(n);
+            }
+            wake();
+        });
+    }
+
+
+    /// Archive, mute, block, leave, members, disappearing messages, star.
+    pub fn chat_act(&self, chat: String, act: ChatAct) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r: Result<(), String> = async {
+                let j = chat.parse::<Jid>().map_err(|e| e.to_string())?;
+                let s = |e: &dyn std::fmt::Display| e.to_string();
+                let parse = |v: &[String]| v.iter().filter_map(|x| x.parse::<Jid>().ok()).collect::<Vec<_>>();
+                match &act {
+                    ChatAct::Archive(true) => client.chat_actions().archive_chat(&j, None).await.map_err(|e| s(&e)),
+                    ChatAct::Archive(false) => client.chat_actions().unarchive_chat(&j, None).await.map_err(|e| s(&e)),
+                    ChatAct::Mute(true) => client.chat_actions().mute_chat(&j).await.map_err(|e| s(&e)),
+                    ChatAct::Mute(false) => client.chat_actions().unmute_chat(&j).await.map_err(|e| s(&e)),
+                    ChatAct::Block(true) => client.blocking().block(&j).await.map_err(|e| s(&e)),
+                    ChatAct::Block(false) => client.blocking().unblock(&j).await.map_err(|e| s(&e)),
+                    ChatAct::Leave => client.groups().leave(j).await.map_err(|e| s(&e)),
+                    ChatAct::Add(v) => client.groups().add_participants(j, &parse(v)).await.map(|_| ()).map_err(|e| s(&e)),
+                    ChatAct::Remove(w) => client.groups().remove_participants(j, &parse(std::slice::from_ref(w))).await.map(|_| ()).map_err(|e| s(&e)),
+                    ChatAct::Ephemeral(secs) => {
+                        if j.is_group() {
+                            client.groups().set_ephemeral(j, *secs).await.map_err(|e| s(&e))
+                        } else {
+                            client.set_chat_disappearing_timer(j, *secs).await.map(|_| ()).map_err(|e| s(&e))
+                        }
+                    }
+                    ChatAct::Star { id, sender, from_me, on } => {
+                        let sj = sender.parse::<Jid>().ok();
+                        let mid = MessageId::try_from(id.as_str()).map_err(|e| s(&e))?;
+                        let r = MessageRef::new(&j, mid, sj.as_ref(), *from_me).map_err(|e| s(&e))?;
+                        if *on { client.chat_actions().star_message(&r).await } else { client.chat_actions().unstar_message(&r).await }.map_err(|e| s(&e))
+                    }
+                }
+            }
+            .await;
+            if let Err(e) = r {
+                let what = match act {
+                    ChatAct::Archive(_) => "archive",
+                    ChatAct::Mute(_) => "change notifications",
+                    ChatAct::Block(true) => "block",
+                    ChatAct::Block(false) => "unblock",
+                    ChatAct::Leave => "leave the group",
+                    ChatAct::Add(_) => "add members",
+                    ChatAct::Remove(_) => "remove the member",
+                    ChatAct::Ephemeral(_) => "change disappearing messages",
+                    ChatAct::Star { .. } => "star the message",
+                };
+                let _ = tx.send(Net::Error(format!("Couldn't {what}: {e}")));
+            } else if matches!(act, ChatAct::Add(_) | ChatAct::Remove(_) | ChatAct::Ephemeral(_) | ChatAct::Block(_)) {
+                for n in load_info(&client, &chat).await {
+                    let _ = tx.send(n);
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Creates a group with these members.
+    pub fn create_group(&self, subject: String, members: Vec<String>) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            use whatsapp_rust::wacore::iq::groups::{GroupCreateOptions, GroupParticipantOptions};
+            let participants: Vec<GroupParticipantOptions> = members.iter().filter_map(|m| m.parse::<Jid>().ok()).map(GroupParticipantOptions::new).collect();
+            let opts = GroupCreateOptions::builder().subject(subject.clone()).participants(participants).build();
+            match client.groups().create_group(opts).await {
+                Ok(r) => {
+                    let _ = tx.send(Net::GroupCreated { jid: jid_str(&r.metadata.id), subject });
+                }
+                Err(e) => {
+                    let _ = tx.send(Net::Error(format!("Couldn't create the group: {e}")));
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Forwards messages: `msgs` are (encoded message or empty, text). Shows each copy
+    /// in the target chat right away.
+    pub fn forward(&self, targets: Vec<String>, msgs: Vec<(Vec<u8>, String)>) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            for chat in targets {
+                for (proto, text) in &msgs {
+                    let mut m = if proto.is_empty() {
+                        let mut ctx = wa::ContextInfo::default();
+                        ctx.is_forwarded = Some(true);
+                        wa::Message::text_with_context(text.clone(), ctx)
+                    } else {
+                        match wa::Message::decode_from_slice(proto) {
+                            Ok(m) => m,
+                            Err(_) => continue,
+                        }
+                    };
+                    mark_forwarded(&mut m);
+                    let id = client.generate_message_id().to_string();
+                    if let Some(Item::New(mut local)) = convert(&m, id.clone(), true, String::new(), String::new(), now()) {
+                        local.status = Status::Pending;
+                        let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(local))], live: false });
+                    }
+                    let error = send_with_id(&client, &chat, id.clone(), m, 0).await.err();
+                    let _ = tx.send(Net::Sent { chat: chat.clone(), id, error });
+                    wake();
+                }
+            }
+        });
+    }
+
+    /// Decrypts a poll vote and hands it back as a `PollChoice`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt_vote(&self, chat: String, poll_id: String, creator: String, secret: Vec<u8>, voter: String, voter_jid: String, payload: Vec<u8>, iv: Vec<u8>) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let (Ok(cj), Ok(vj)) = (creator.parse::<Jid>(), voter_jid.parse::<Jid>()) else { return };
+            let ct = whatsapp_rust::PollVoteCiphertext { enc_payload: &payload, enc_iv: &iv };
+            match client.polls().decrypt_vote_raw(ct, &secret, &poll_id, &cj, &vj).await {
+                Ok(hashes) => {
+                    let _ = tx.send(Net::Items { items: vec![(chat, Item::PollChoice { target: poll_id, voter, hashes })], live: false });
+                    wake();
+                }
+                Err(e) => log::warn!("poll vote: {e}"),
+            }
+        });
+    }
+
+    /// Votes in a poll (an empty list takes the vote back).
+    pub fn vote(&self, chat: String, poll_id: String, creator: String, secret: Vec<u8>, options: Vec<String>) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let r: Result<(), String> = async {
+                let cj = chat.parse::<Jid>().map_err(|e| e.to_string())?;
+                let creator = creator.parse::<Jid>().map_err(|e| e.to_string())?;
+                client.polls().vote_raw(cj, &poll_id, &creator, &secret, &options).await.map(|_| ()).map_err(|e| e.to_string())
+            }
+            .await;
+            if let Err(e) = r {
+                let _ = tx.send(Net::Error(format!("Couldn't vote: {e}")));
+            }
+        });
+    }
+
+    /// Sends a new poll.
+    pub fn create_poll(&self, chat: String, question: String, options: Vec<String>, multi: bool) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r: Result<(), String> = async {
+                let cj = chat.parse::<Jid>().map_err(|e| e.to_string())?;
+                let n = if multi { options.len() as u32 } else { 1 };
+                let created = client.polls().create(cj, &question, &options, n).await.map_err(|e| e.to_string())?;
+                let (res, creator, secret) = created.into_parts();
+                let mut text = question.clone();
+                for o in &options {
+                    text.push_str("\n○ ");
+                    text.push_str(o);
+                }
+                let msg = Msg {
+                    id: res.message_id.to_string(),
+                    from_me: true,
+                    ts: now(),
+                    kind: Kind::Poll,
+                    text,
+                    status: Status::Sent,
+                    poll: Some(crate::store::Poll { question, options, multi, secret: secret.as_bytes().to_vec(), creator: jid_str(&creator), votes: Default::default() }),
+                    ..Default::default()
+                };
+                let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(msg))], live: false });
+                Ok(())
+            }
+            .await;
+            if let Err(e) = r {
+                let _ = tx.send(Net::Error(format!("Couldn't send the poll: {e}")));
+            }
+            wake();
+        });
+    }
+
+    /// Downloads a voice / audio message (kept in the audio cache) and decodes it.
+    pub fn fetch_audio(&self, chat: String, id: String, proto: Vec<u8>) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r: Result<Vec<u8>, String> = async {
+                let m = wa::Message::decode_from_slice(&proto).map_err(|e| e.to_string())?;
+                let a = m.audio_message.as_option().ok_or("not an audio message")?;
+                client.download(a, DownloadLimits::default()).await.map_err(|e| err_chain(&e))
+            }
+            .await;
+            let path = crate::audio::cache_path(&id);
+            let result = match r {
+                Ok(bytes) => {
+                    let _ = std::fs::write(&path, &bytes);
+                    tokio::task::spawn_blocking(move || crate::audio::decode(&bytes)).await.map_err(|e| e.to_string()).and_then(|r| r)
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(Net::Audio { chat, id, result });
+            wake();
+        });
+    }
+
+    /// Sends a recorded voice message (Opus in Ogg, like the phones send).
+    pub fn send_voice(&self, chat: String, id: String, voice: crate::audio::Voice, ephemeral: u32) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r: Result<(), String> = async {
+                let _ = std::fs::write(crate::audio::cache_path(&id), &voice.ogg);
+                let up = client.upload(voice.ogg, MediaType::Audio, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                let mut a = wa::message::AudioMessage::default();
+                a.url = Some(up.url);
+                a.direct_path = Some(up.direct_path);
+                a.media_key = Some(up.media_key.to_vec());
+                a.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+                a.file_sha256 = Some(up.file_sha256.to_vec());
+                a.file_length = Some(up.file_length);
+                a.media_key_timestamp = Some(up.media_key_timestamp);
+                a.mimetype = Some("audio/ogg; codecs=opus".into());
+                a.seconds = Some(voice.seconds);
+                a.ptt = Some(true);
+                a.waveform = Some(voice.waveform);
+                let mut msg = wa::Message::default();
+                msg.audio_message = MessageField::some(a);
+                if let Some(Item::New(mut local)) = convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
+                    local.status = Status::Pending;
+                    let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(local))], live: false });
+                    wake();
+                }
+                send_with_id(&client, &chat, id.clone(), msg, ephemeral).await
+            }
+            .await;
+            let _ = tx.send(Net::Sent { chat, id, error: r.err() });
+            wake();
+        });
+    }
+
     pub fn fetch_avatar(&self, jid: String) {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
@@ -545,6 +845,66 @@ impl Conn {
         }
         self.rt.shutdown_timeout(std::time::Duration::from_millis(500));
     }
+}
+
+/// The info panel's data for a chat (plus any LID ↔ number pairs learned on the way).
+async fn load_info(client: &Client, chat: &str) -> Vec<Net> {
+    let Ok(j) = chat.parse::<Jid>() else { return vec![] };
+    let mut out = vec![];
+    let mut info = ChatInfo::default();
+    if j.is_group() {
+        match client.groups().fetch_metadata(&j).await {
+            Ok(md) => {
+                info.description = md.description.clone().unwrap_or_default();
+                info.created = md.creation_time.unwrap_or(0) as i64;
+                info.ephemeral = Some(md.ephemeral.as_ref().and_then(|e| e.expiration).unwrap_or(0));
+                info.members = md
+                    .participants
+                    .iter()
+                    .map(|p| {
+                        let who = p.phone_number.as_ref().unwrap_or(&p.jid);
+                        (jid_str(who), !matches!(p.participant_type, whatsapp_rust::wacore::iq::groups::ParticipantType::Member))
+                    })
+                    .collect();
+                for p in &md.participants {
+                    if let (Some(pn), true) = (&p.phone_number, p.jid.is_lid()) {
+                        out.push(Net::Lid { lid: jid_str(&p.jid), pn: jid_str(pn) });
+                    }
+                }
+            }
+            Err(e) => return vec![Net::Error(format!("Couldn't load the group info: {e}"))],
+        }
+    } else {
+        if let Ok(m) = client.contacts().get_user_info(std::slice::from_ref(&j)).await {
+            info.about = m.values().next().and_then(|u| u.status.clone()).unwrap_or_default();
+        }
+        info.blocked = client.blocking().is_blocked(&j).await.unwrap_or(false);
+    }
+    out.push(Net::Info { chat: chat.to_string(), info });
+    out
+}
+
+/// Sets "forwarded" on the message's context (and drops the quote it replied to).
+fn mark_forwarded(m: &mut wa::Message) {
+    macro_rules! fwd {
+        ($($f:ident),*) => {
+            $(if let Some(x) = m.$f.as_option_mut() {
+                let c = x.context_info.get_or_insert_default();
+                c.is_forwarded = Some(true);
+                c.forwarding_score = Some(c.forwarding_score.unwrap_or(0) + 1);
+                c.quoted_message = Default::default();
+                c.stanza_id = None;
+                c.participant = None;
+                return;
+            })*
+        };
+    }
+    if let Some(t) = m.conversation.take() {
+        let mut e = wa::message::ExtendedTextMessage::default();
+        e.text = Some(t);
+        m.extended_text_message = MessageField::some(e);
+    }
+    fwd!(extended_text_message, image_message, video_message, audio_message, document_message, sticker_message, location_message, contact_message);
 }
 
 async fn send_with_id(client: &Client, chat: &str, id: String, msg: wa::Message, ephemeral: u32) -> Result<(), String> {
@@ -835,10 +1195,20 @@ fn convert_history(h: &wa::HistorySync) -> History {
             ) else {
                 continue;
             };
+            let mut poll_choices = vec![];
             let item = match item {
                 Item::New(mut m) => {
                     m.status = if from_me { status_of(w.status) } else { Status::Read };
                     m.starred = w.starred.unwrap_or(false);
+                    for pu in &w.poll_updates {
+                        let (Some(k), Some(v)) = (pu.poll_update_message_key.as_option(), pu.vote.as_option()) else { continue };
+                        let voter = if k.from_me.unwrap_or(false) {
+                            "me".to_string()
+                        } else {
+                            k.participant.clone().or_else(|| k.remote_jid.clone()).unwrap_or_default()
+                        };
+                        poll_choices.push(Item::PollChoice { target: m.id.clone(), voter, hashes: v.selected_options.clone() });
+                    }
                     for r in &w.reactions {
                         let (Some(k), Some(t)) = (r.key.as_option(), &r.text) else { continue };
                         if t.is_empty() {
@@ -856,9 +1226,15 @@ fn convert_history(h: &wa::HistorySync) -> History {
                 other => other,
             };
             out.items.push((id.clone(), item));
+            out.items.extend(poll_choices.into_iter().map(|c| (id.clone(), c)));
         }
     }
     out
+}
+
+/// A poll option's hash, as votes name them.
+pub fn option_hash(name: &str) -> [u8; 32] {
+    whatsapp_rust::wacore::poll::compute_option_hash(name)
 }
 
 fn ctx_quote(ctx: Option<&wa::ContextInfo>) -> (Option<Quote>, bool) {
@@ -1000,6 +1376,12 @@ pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, pus
             _ => None,
         };
     }
+    if let Some(u) = m.poll_update_message.as_option() {
+        let target = u.poll_creation_message_key.as_option().and_then(|k| k.id.clone())?;
+        let v = u.vote.as_option()?;
+        let voter = if from_me { "me".to_string() } else { sender };
+        return Some(Item::PollVote { target, voter, payload: v.enc_payload.clone()?, iv: v.enc_iv.clone()? });
+    }
     if let Some(r) = m.reaction_message.as_option() {
         let target = r.key.as_option().and_then(|k| k.id.clone())?;
         let who = if from_me { "me".to_string() } else { sender };
@@ -1062,6 +1444,7 @@ pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, pus
         out.kind = if a.ptt.unwrap_or(false) { Kind::Voice } else { Kind::Audio };
         let mut md = media(None, a.mimetype.as_ref(), a.file_length);
         md.seconds = a.seconds.unwrap_or(0);
+        md.waveform = a.waveform.clone().unwrap_or_default();
         let ext = if md.mime.contains("ogg") { "ogg" } else if md.mime.contains("mpeg") { "mp3" } else { "m4a" };
         md.file_name = format!("audio-{}.{ext}", out.id);
         out.media = Some(md);
@@ -1099,6 +1482,20 @@ pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, pus
         m.poll_creation_message.as_option().or(m.poll_creation_message_v2.as_option()).or(m.poll_creation_message_v3.as_option())
     {
         out.kind = Kind::Poll;
+        let secret = msg
+            .message_context_info
+            .as_option()
+            .or(m.message_context_info.as_option())
+            .and_then(|c| c.message_secret.clone())
+            .unwrap_or_default();
+        out.poll = Some(crate::store::Poll {
+            question: p.name.clone().unwrap_or_default(),
+            options: p.options.iter().filter_map(|o| o.option_name.clone()).collect(),
+            multi: p.selectable_options_count.unwrap_or(0) != 1,
+            secret,
+            creator: if from_me { String::new() } else { out.sender.clone() },
+            votes: Default::default(),
+        });
         let mut t = p.name.clone().unwrap_or_default();
         for o in &p.options {
             if let Some(n) = &o.option_name {
@@ -1189,7 +1586,7 @@ Open WhatsApp on your phone to join.");
         // an album's photos, votes, encrypted reactions… arrive as messages of their own
         return None;
     } else if m.sender_key_distribution_message.is_set()
-        || m.poll_update_message.is_set()
+
         || m.keep_in_chat_message.is_set()
         || m.pin_in_chat_message.is_set()
         || m.message_context_info.is_set() && is_empty_content(m)

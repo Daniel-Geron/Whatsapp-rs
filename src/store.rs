@@ -81,6 +81,9 @@ pub struct Media {
     pub h: u32,
     #[serde(default)]
     pub seconds: u32,
+    /// Voice messages: loudness bars (0-100) as the sender's phone measured them.
+    #[serde(default, with = "b64", skip_serializing_if = "Vec::is_empty")]
+    pub waveform: Vec<u8>,
     /// Where the downloaded file was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<PathBuf>,
@@ -118,6 +121,41 @@ pub struct Msg {
     pub starred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Media>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll: Option<Poll>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Poll {
+    pub question: String,
+    pub options: Vec<String>,
+    /// More than one answer allowed.
+    #[serde(default)]
+    pub multi: bool,
+    /// The poll's message secret: votes are encrypted with it.
+    #[serde(default, with = "b64", skip_serializing_if = "Vec::is_empty")]
+    pub secret: Vec<u8>,
+    /// Who created it, as the poll was addressed (phone number or LID); empty = us.
+    #[serde(default)]
+    pub creator: String,
+    /// Voter ("me" for us) → the options they chose.
+    #[serde(default)]
+    pub votes: HashMap<String, Vec<usize>>,
+}
+
+impl Poll {
+    /// (votes per option, people who voted)
+    pub fn tally(&self) -> (Vec<usize>, usize) {
+        let mut n = vec![0; self.options.len()];
+        for v in self.votes.values() {
+            for &i in v {
+                if let Some(c) = n.get_mut(i) {
+                    *c += 1;
+                }
+            }
+        }
+        (n, self.votes.values().filter(|v| !v.is_empty()).count())
+    }
 }
 
 impl Msg {
@@ -178,6 +216,12 @@ pub struct Chat {
     /// Muted until (unix secs); -1 = forever; 0 = not muted.
     #[serde(default)]
     pub muted_until: i64,
+    /// Your own order for pinned chats (set by Move up / down); 0 = by pin time.
+    #[serde(default)]
+    pub pin_order: i64,
+    /// Disappearing messages timer (seconds); 0 = off.
+    #[serde(default)]
+    pub ephemeral: u32,
     /// Last activity, for sorting chats without messages.
     #[serde(default)]
     pub last_ts: i64,
@@ -199,7 +243,8 @@ impl Chat {
 
     /// When it was pinned (here or on the phone); 0 = not pinned.
     pub fn pin_ts(&self) -> i64 {
-        self.pinned.max(self.local_pin)
+        let t = self.pinned.max(self.local_pin);
+        if t > 0 && self.pin_order != 0 { self.pin_order } else { t }
     }
 
     pub fn sort_ts(&self) -> i64 {
@@ -539,6 +584,11 @@ mod tests {
         s.chat("c").local_pin = 20;
         s.chat("d").local_pin = 40;
         assert_eq!(s.sorted_ids(), ["d", "b", "c", "a", "f", "e"]);
+        // moving "a" above "c" swaps their keys
+        let (ka, kc) = (s.chats["a"].pin_ts(), s.chats["c"].pin_ts());
+        s.chat("a").pin_order = kc;
+        s.chat("c").pin_order = ka;
+        assert_eq!(s.sorted_ids(), ["d", "b", "a", "c", "f", "e"]);
     }
 
     #[test]

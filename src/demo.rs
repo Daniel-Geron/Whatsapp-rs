@@ -69,8 +69,13 @@ pub fn store() -> Store {
     c.upsert(r);
     let mut q = mk(false, dana, 600, "Near Mitzpe Ramon. We should go together sometime");
     q.quote = Some(Quote { id: "DEMO0005".into(), sender: s.me.clone(), text: "Wow, where is that?".into() });
+    q.starred = true;
     c.upsert(q);
     c.upsert(mk(false, dana, 500, "😍"));
+    let mut vm = mk(false, dana, 450, "");
+    vm.kind = Kind::Voice;
+    vm.media = Some(Media { seconds: 9, waveform: voice(9).waveform(64), ..Default::default() });
+    c.upsert(vm);
     let mut st = mk(false, dana, 400, "");
     st.kind = Kind::Sticker;
     st.media = Some(Media { hash: "demo-3".into(), w: 512, h: 512, ..Default::default() });
@@ -92,6 +97,24 @@ pub fn store() -> Store {
     doc.media = Some(Media { file_name: "Recipe - Grandma's cake.pdf".into(), size: 245_000, ..Default::default() });
     c.upsert(doc);
     c.upsert(mk(false, "972503333333@s.whatsapp.net", 1400, "Here is the recipe, in case anyone wants to bake it"));
+    let mut poll = mk(false, "972502222222@s.whatsapp.net", 1200, "Friday dessert?
+○ Grandma's cake
+○ Ice cream
+○ Fruit salad");
+    poll.kind = Kind::Poll;
+    poll.poll = Some(crate::store::Poll {
+        question: "Friday dessert?".into(),
+        options: vec!["Grandma's cake".into(), "Ice cream".into(), "Fruit salad".into()],
+        votes: [
+            ("972503333333@s.whatsapp.net".to_string(), vec![0]),
+            ("972504444444@s.whatsapp.net".to_string(), vec![0]),
+            ("972502222222@s.whatsapp.net".to_string(), vec![1]),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    });
+    c.upsert(poll);
     s.chats.insert(g.into(), c);
 
     // Pinned chat with yourself
@@ -99,7 +122,7 @@ pub fn store() -> Store {
     c.upsert(mk(true, "", 2 * day, "Shopping: milk, eggs, bread"));
     let mut v = mk(true, "", 2 * day - 60, "");
     v.kind = Kind::Voice;
-    v.media = Some(Media { seconds: 14, ..Default::default() });
+    v.media = Some(Media { seconds: 14, waveform: voice(14).waveform(64), ..Default::default() });
     c.upsert(v);
     s.chats.insert(s.me.clone(), c);
 
@@ -216,4 +239,21 @@ pub fn sticker_image(hash: &str) -> Option<egui::ColorImage> {
         }
     }
     Some(egui::ColorImage::new([size, size], px))
+}
+
+/// A made-up voice for `--demo`: syllables of a gliding tone, so playing can be tried.
+pub fn voice(seconds: u32) -> crate::audio::Pcm {
+    let rate = 48_000u32;
+    let n = rate as usize * seconds.max(1) as usize;
+    let mut s = Vec::with_capacity(n);
+    let mut phase = 0.0f32;
+    for i in 0..n {
+        let t = i as f32 / rate as f32;
+        let syllable = (t * 3.1).fract();
+        let env = if syllable < 0.7 { (syllable / 0.7 * std::f32::consts::PI).sin() } else { 0.0 };
+        let f = 170.0 + 40.0 * (t * 1.3).sin();
+        phase += f / rate as f32 * std::f32::consts::TAU;
+        s.push((phase.sin() * 0.6 + (2.0 * phase).sin() * 0.25) * env * 0.4);
+    }
+    crate::audio::Pcm { samples: std::sync::Arc::new(s), channels: 1, rate }
 }

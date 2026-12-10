@@ -15,6 +15,11 @@ egui = { version = "0.38", default-features = false }
 # color emoji (Segoe UI Emoji's COLR glyphs)
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 unicode-segmentation = "1.13"
+# voice messages: recording/playback (WASAPI), Opus in Ogg (pure Rust), MP3/AAC audio
+cpal = "0.18.2"
+rusty-opus = "1.0.2"
+ogg = "0.9.2"
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "aac", "isomp4"] }
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links"] }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "0.4", default-features = false }

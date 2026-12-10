@@ -33,7 +33,9 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 
 - **Link with a QR code**, like WhatsApp Web (WhatsApp → Linked devices → Link a device). The session is remembered; you only scan once.
 - **Chat list** like WhatsApp Web: pinned chats on top, unread badges, muted and pinned icons, read ticks and a preview of the last message, *typing…*, an **Archived** folder, the **All / Unread / Groups** filters and search.
-- **Unlimited pins:** right-click a chat → *Pin chat*. Pins made here are kept on this computer, so there is no limit of 3; chats pinned on your phone show as pinned too. Unpinning one of those also unpins it on the phone.
+- **Unlimited pins:** right-click a chat → *Pin chat*. Pins made here are kept on this computer, so there is no limit of 3; chats pinned on your phone show as pinned too. Unpinning one of those also unpins it on the phone. Right-click a pinned chat → *Move up* / *Move down* to put your pins in your own order.
+- **Archive and mute:** right-click a chat → *Archive chat* / *Mute notifications* (synced with your phone).
+- **New chat:** the pencil button next to ⋯ lists your contacts; search by name or number, or start a **new group**.
 - **Hidden chats:** right-click a chat → *Hide chat*. It leaves the list, its unread count is not shown anywhere, and it never sends a notification. Hidden chats are only on this computer, so your phone is not affected. To see them, open ⋯ → *Hidden chats*; right-click → *Unhide chat* to bring one back.
 - **Stickers:** stickers in chats show as real images (downloaded once and kept in a local cache). The picker next to the emoji button has a **Stickers** tab with your **favorite stickers from the phone**, the ones you sent recently and the ones you got in chats; click one to send it. Right-click a sticker to add it to or remove it from favorites (favorites added here stay on this computer). Animated stickers show their first frame.
 - **Search** finds chats, contacts you haven't messaged yet and the messages themselves (click a message to jump to it). Type a phone number to start a chat with someone who isn't in your contacts.
@@ -43,14 +45,18 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **Conversations:** bubbles with the time and ✓ / ✓✓ / blue ✓✓ ticks, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, color emoji (also inside Hebrew/Arabic text), links (Ctrl+click or right-click → Open link).
 - **Right-to-left text:** Hebrew and Arabic are right-aligned, and mixed Hebrew/English lines are in the right order.
 - **Send:** text (Enter sends, Shift+Enter adds a line), emoji picker, **reply** (double-click a message or right-click → Reply), **react**, **edit** (your messages, 15 minutes), **delete for everyone**, and **photos and files**: the **+** button, **Ctrl+V** (a copied image or screenshot, or files copied in Explorer) or **drag and drop** onto the window. A preview opens first, where you can add a caption; Enter sends. Photos go as photos, anything else as a document.
-- **Media:** photo, video and sticker previews in the chat; click a photo to open it full size; documents, voice messages, audio and videos are downloaded to your *Downloads* folder and opened.
+- **Voice messages:** play them in the chat with a waveform you can click to jump, and 1× / 1.5× / 2× speed. With the message box empty, the send button becomes a microphone: click it to **record** one, then send (Enter) or throw it away (Esc).
+- **Polls:** see the options, live vote counts and who voted (hover an option), and click to vote. **+** → *Poll* creates one, with one or several answers allowed.
+- **Contact and group info:** click the chat's header. It shows the profile picture, *about* text or group description, recent photos, starred messages, the group's members and admins, and settings: mute, **disappearing messages**, archive, **block / unblock**, **add / remove members** (as an admin) and **exit group**.
+- **Star and forward:** right-click a message → *Star* (⋯ → *Starred messages* lists them) or *Forward* to one or more chats.
+- **Media:** photo, video and sticker previews in the chat; click a photo to open it full size; documents and videos are downloaded to your *Downloads* folder and opened.
 - **Profile pictures**, fetched as chats scroll into view and cached for two days.
 - **Read receipts** are sent when you open a chat; read state, pins, mutes and archive status stay in sync with your phone.
 - **Windows notifications** for new messages while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of six built-in ones (Pop, Ding, Chime, Bubble, Marimba, Soft bell) or your own `.wav` / `.mp3`.
 - **Light, dark or the same as Windows** (⋯ menu), with WhatsApp's colors.
 - Only one window runs; starting it again brings the open one to the front.
 
-Not yet: voice/video calls, recording voice messages, playing audio and video inside the app, polls, status updates, channels, creating groups, and linking by phone number instead of QR.
+Not yet: voice/video calls, playing videos inside the app, status updates, channels, and linking by phone number instead of QR.
 
 ## Download
 
@@ -78,6 +84,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `chats.json` | chats, contacts and the newest 1,500 messages of each chat |
 | `avatars\` | profile pictures |
 | `stickers\` | downloaded stickers |
+| `audio\` | voice messages you played or recorded |
 | `settings.json` | theme and notifications |
 | `sounds\`, `preset-sounds\` | your own notification sound, and the built-in ones once used |
 
