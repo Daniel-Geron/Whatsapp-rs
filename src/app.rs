@@ -2621,7 +2621,7 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(vec2(12.0, 4.0))));
         let draft = self.drafts.entry(chat.to_string()).or_default();
         // Enter sends; Shift+Enter is a new line (consumed before the TextEdit sees it)
-        let text_id = child.make_persistent_id(("bidi_edit", "composer"));
+        let text_id = egui::Id::new(("bidi_edit", "composer"));
         let has_focus = child.memory(|m| m.has_focus(text_id));
         let mut send = false;
         if has_focus {

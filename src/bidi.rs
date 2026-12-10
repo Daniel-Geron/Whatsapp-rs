@@ -497,7 +497,8 @@ pub fn text_edit(
     salt: &str,
     cfg: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
 ) -> (egui::Response, usize) {
-    let id = ui.make_persistent_id(("bidi_edit", salt));
+    // global, so callers can find it (e.g. the composer checks focus before the ScrollArea)
+    let id = egui::Id::new(("bidi_edit", salt));
     let focused = ui.memory(|m| m.has_focus(id));
     if focused {
         delete_clusters(ui, id, text);
