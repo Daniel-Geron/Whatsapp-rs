@@ -174,7 +174,6 @@ impl Conn {
             let em = emit.clone();
             let bot = Bot::builder()
                 .with_backend(store)
-                .with_push_name("Windows")
                 .on_event(move |ev, client| {
                     let em = em.clone();
                     async move { handle_event(ev, client, em).await }
@@ -954,7 +953,13 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
             if matches!(&*ev, Event::Connected(_)) {
                 let pn = client.pn().map(|j| jid_str(&j)).unwrap_or_default();
                 let lid = client.lid().map(|j| jid_str(&j)).unwrap_or_default();
-                let name = client.push_name();
+                let mut name = client.push_name();
+                // Builds before this fix forced the profile name to "Windows" on every start.
+                // Replay the critical app state block so the phone's real name comes back.
+                if name == "Windows" {
+                    let _ = client.resync_app_state_collection(whatsapp_rust::WAPatchName::CriticalBlock).await;
+                    name = client.push_name();
+                }
                 emit(Net::Me { pn, lid, name });
                 let _ = client.presence().set_available().await;
             }
