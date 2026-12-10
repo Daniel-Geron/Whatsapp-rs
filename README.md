@@ -1,62 +1,88 @@
-# WhatsApp-rs
+<div align="center">
+  <img src="docs/readme/icon.png" alt="WhatsApp-rs app icon" width="96">
+  <h1>WhatsApp-rs</h1>
+  <p><strong>A lightweight, native WhatsApp client for Windows, written in Rust.</strong></p>
+  <p>No Electron, no WebView, no browser engine, no GPU driver: one small <code>whatsapp.exe</code> that links to your phone the way WhatsApp Web does, and uses about <strong>35 MB of RAM</strong>.</p>
 
-**A lightweight, native WhatsApp client for Windows, written in Rust.**
-No Electron, no WebView, no browser engine, no GPU driver: one ~30 MB `whatsapp.exe` that links to your phone the way WhatsApp Web does, and uses about **35 MB of RAM**. A WhatsApp Web tab or the official desktop app typically uses several hundred MB.
+  <p>
+    <a href="https://github.com/Daniel-Geron/Whatsapp-rs/releases/latest"><img src="https://img.shields.io/github/v/release/Daniel-Geron/Whatsapp-rs?style=flat-square&color=25d366" alt="Latest release"></a>
+    <a href="https://github.com/Daniel-Geron/Whatsapp-rs/releases"><img src="https://img.shields.io/github/downloads/Daniel-Geron/Whatsapp-rs/total?style=flat-square&color=25d366" alt="Downloads"></a>
+    <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-333?style=flat-square" alt="Windows 10 and 11">
+    <img src="https://img.shields.io/badge/made%20with-Rust-333?style=flat-square&logo=rust" alt="Made with Rust">
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Daniel-Geron/Whatsapp-rs?style=flat-square&color=333" alt="License: MIT"></a>
+  </p>
 
-![WhatsApp-rs with a chat open](docs/screenshots/chat.png)
+  <p>
+    <a href="https://github.com/Daniel-Geron/Whatsapp-rs/releases/latest">Download</a> ·
+    <a href="#features">Features</a> ·
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="#building">Build from source</a> ·
+    <a href="#your-data">Your data</a> ·
+    <a href="#legal">Legal</a>
+  </p>
+</div>
 
-<table>
-<tr>
-<td><img src="docs/screenshots/dark.png" alt="Dark theme"><br><sub>Dark theme, group chats, read ticks</sub></td>
-<td><img src="docs/screenshots/stickers.png" alt="Sticker picker"><br><sub>Your favorite stickers from the phone</sub></td>
-</tr>
-<tr>
-<td><img src="docs/screenshots/group.png" alt="Group chat"><br><sub>Group chats with files, reactions and sender names</sub></td>
-<td><img src="docs/screenshots/search.png" alt="Search"><br><sub>Search chats, contacts and messages</sub></td>
-</tr>
-</table>
-
-<sub>All screenshots use the built-in demo mode (`--demo`): the people, numbers and messages are made up.</sub>
-
-## Why
-
-- **Small and fast.** It starts instantly and idles at a few tens of MB, instead of a whole browser.
-- **Things the official apps don't do:** unlimited pinned chats, and hidden chats that never notify you.
-- **Private.** Your messages stay end-to-end encrypted and are stored only on your own computer. There is no server, account, telemetry or analytics of any kind.
-
-It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU rasterizer into a plain Win32 window. The protocol (pairing, Signal end-to-end encryption, history sync, media) comes from the open-source [`whatsapp-rust`](https://github.com/oxidezap/whatsapp-rust) library.
+<p align="center">
+  <img src="docs/readme/hero.jpg" alt="WhatsApp-rs in light and dark mode: a chat with a photo and a voice message playing, and a group chat with a poll next to the group info panel" width="100%">
+</p>
 
 > [!WARNING]
 > **This is an unofficial client.** It is not made, endorsed or supported by WhatsApp or Meta. WhatsApp's Terms of Service don't allow unofficial clients, so using it may get your account restricted or banned. Read [Legal](#legal) before you use it, and use it at your own risk.
 
+## Why
+
+- **Small and fast.** It starts instantly and idles at a few tens of MB. A WhatsApp Web tab or the official desktop app typically uses several hundred.
+- **Everything you use every day:** chats and groups, voice messages, polls, stickers, reactions, replies, photos and files, search, contact and group info, all synced with your phone.
+- **Things the official apps don't do:** unlimited pinned chats in your own order, and hidden chats that never notify you.
+- **Private.** Your messages stay end-to-end encrypted and are stored only on your own computer. There is no server, account, telemetry or analytics of any kind.
+
+It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU rasterizer into a plain Win32 window. The protocol (pairing, Signal end-to-end encryption, history sync, media) comes from the open-source [`whatsapp-rust`](https://github.com/oxidezap/whatsapp-rust) library.
+
 ## Features
 
-- **Link with a QR code**, like WhatsApp Web (WhatsApp → Linked devices → Link a device). The session is remembered; you only scan once.
-- **Chat list** like WhatsApp Web: pinned chats on top, unread badges, muted and pinned icons, read ticks and a preview of the last message, *typing…*, an **Archived** folder, the **All / Unread / Groups** filters and search.
-- **Unlimited pins:** right-click a chat → *Pin chat*. Pins made here are kept on this computer, so there is no limit of 3; chats pinned on your phone show as pinned too. Unpinning one of those also unpins it on the phone. Right-click a pinned chat → *Move up* / *Move down* to put your pins in your own order.
-- **Archive and mute:** right-click a chat → *Archive chat* / *Mute notifications* (synced with your phone).
-- **New chat:** the pencil button next to ⋯ lists your contacts; search by name or number, or start a **new group**.
-- **Hidden chats:** right-click a chat → *Hide chat*. It leaves the list, its unread count is not shown anywhere, and it never sends a notification. Hidden chats are only on this computer, so your phone is not affected. To see them, open ⋯ → *Hidden chats*; right-click → *Unhide chat* to bring one back.
-- **Stickers:** stickers in chats show as real images (downloaded once and kept in a local cache). The picker next to the emoji button has a **Stickers** tab with your **favorite stickers from the phone**, the ones you sent recently and the ones you got in chats; click one to send it. Right-click a sticker to add it to or remove it from favorites (favorites added here stay on this computer). Animated stickers show their first frame.
-- **Search** finds chats, contacts you haven't messaged yet and the messages themselves (click a message to jump to it). Type a phone number to start a chat with someone who isn't in your contacts.
-- **Unread count in the window title**, e.g. *(3) WhatsApp* (muted, archived and hidden chats don't count).
-- **More message types:** events, group invitations, scheduled calls, round video messages, photos sent as an album, documents with a caption, business messages with buttons. Anything still unsupported says what type it is.
-- **History sync:** your recent chats and messages come from the phone when you link.
+**Chatting**
 - **Conversations:** bubbles with the time and ✓ / ✓✓ / blue ✓✓ ticks, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, color emoji (also inside Hebrew/Arabic text), links (Ctrl+click or right-click → Open link).
-- **Right-to-left text:** Hebrew and Arabic are right-aligned, and mixed Hebrew/English lines are in the right order.
 - **Send:** text (Enter sends, Shift+Enter adds a line), emoji picker, **reply** (double-click a message or right-click → Reply), **react**, **edit** (your messages, 15 minutes), **delete for everyone**, and **photos and files**: the **+** button, **Ctrl+V** (a copied image or screenshot, or files copied in Explorer) or **drag and drop** onto the window. A preview opens first, where you can add a caption; Enter sends. Photos go as photos, anything else as a document.
 - **Voice messages:** play them in the chat with a waveform you can click to jump, and 1× / 1.5× / 2× speed. With the message box empty, the send button becomes a microphone: click it to **record** one, then send (Enter) or throw it away (Esc).
 - **Polls:** see the options, live vote counts and who voted (hover an option), and click to vote. **+** → *Poll* creates one, with one or several answers allowed.
-- **Contact and group info:** click the chat's header. It shows the profile picture, *about* text or group description, recent photos, starred messages, the group's members and admins, and settings: mute, **disappearing messages**, archive, **block / unblock**, **add / remove members** (as an admin) and **exit group**.
+- **Stickers:** stickers in chats show as real images (downloaded once and kept in a local cache). The picker next to the emoji button has a **Stickers** tab with your **favorite stickers from the phone**, the ones you sent recently and the ones you got in chats; click one to send it. Right-click a sticker to add it to or remove it from favorites (favorites added here stay on this computer). Animated stickers show their first frame.
 - **Star and forward:** right-click a message → *Star* (⋯ → *Starred messages* lists them) or *Forward* to one or more chats.
+- **More message types:** events, group invitations, scheduled calls, round video messages, photos sent as an album, documents with a caption, business messages with buttons. Anything still unsupported says what type it is.
+- **Right-to-left text:** Hebrew and Arabic are right-aligned, and mixed Hebrew/English lines are in the right order.
 - **Media:** photo, video and sticker previews in the chat; click a photo to open it full size; documents and videos are downloaded to your *Downloads* folder and opened.
-- **Profile pictures**, fetched as chats scroll into view and cached for two days.
+
+**Your chats**
+- **Chat list** like WhatsApp Web: pinned chats on top, unread badges, muted and pinned icons, read ticks and a preview of the last message, *typing…*, an **Archived** folder, the **All / Unread / Groups** filters and search.
+- **New chat:** the pencil button next to ⋯ lists your contacts; search by name or number, or start a **new group**.
+- **Unlimited pins:** right-click a chat → *Pin chat*. Pins made here are kept on this computer, so there is no limit of 3; chats pinned on your phone show as pinned too. Unpinning one of those also unpins it on the phone. Right-click a pinned chat → *Move up* / *Move down* to put your pins in your own order.
+- **Archive and mute:** right-click a chat → *Archive chat* / *Mute notifications* (synced with your phone).
+- **Hidden chats:** right-click a chat → *Hide chat*. It leaves the list, its unread count is not shown anywhere, and it never sends a notification. Hidden chats are only on this computer, so your phone is not affected. To see them, open ⋯ → *Hidden chats*; right-click → *Unhide chat* to bring one back.
+- **Search** finds chats, contacts you haven't messaged yet and the messages themselves (click a message to jump to it). Type a phone number to start a chat with someone who isn't in your contacts.
+- **Contact and group info:** click the chat's header. It shows the profile picture, *about* text or group description, recent photos, starred messages, the group's members and admins, and settings: mute, **disappearing messages**, archive, **block / unblock**, **add / remove members** (as an admin) and **exit group**.
+
+**Sync and desktop**
+- **Link with a QR code**, like WhatsApp Web (WhatsApp → Linked devices → Link a device). The session is remembered; you only scan once.
+- **History sync:** your recent chats and messages come from the phone when you link.
 - **Read receipts** are sent when you open a chat; read state, pins, mutes and archive status stay in sync with your phone.
+- **Profile pictures**, fetched as chats scroll into view and cached for two days.
 - **Windows notifications** for new messages while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of six built-in ones (Pop, Ding, Chime, Bubble, Marimba, Soft bell) or your own `.wav` / `.mp3`.
+- **Unread count in the window title**, e.g. *(3) WhatsApp* (muted, archived and hidden chats don't count).
 - **Light, dark or the same as Windows** (⋯ menu), with WhatsApp's colors.
 - Only one window runs; starting it again brings the open one to the front.
 
 Not yet: voice/video calls, playing videos inside the app, status updates, channels, and linking by phone number instead of QR.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/readme/features.jpg" alt="Voice messages with a waveform and speed, a poll with vote counts, the group info panel, the new chat panel, the sticker picker and the Create poll dialog" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/readme/light-dark.jpg" alt="The same group chat in light and dark mode" width="100%">
+</p>
+
+<sub>All screenshots use the built-in demo mode (`--demo`): the people, numbers and messages are made up.</sub>
 
 ## Download
 
@@ -106,6 +132,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `src/store.rs` | local chats, contacts and messages, saved as JSON |
 | `src/app.rs` | the window: QR screen, chat list, conversation, composer, photo viewer |
 | `src/media.rs` | image decoding, thumbnails, download paths |
+| `src/audio.rs` | voice messages: microphone recording, Opus encoding and decoding, playback |
 | `src/sounds.rs` | the built-in notification sounds, synthesized in code |
 | `src/sys.rs` | Windows bits: file picker, notifications, single instance |
 | `src/theme.rs` | WhatsApp colors, fonts, egui style |

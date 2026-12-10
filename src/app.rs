@@ -418,6 +418,10 @@ impl App {
             settings.theme = std::env::args().nth(i + 1).unwrap_or_default();
         }
         settings.apply(ctx);
+        // `UI_TEST_ZOOM=1.5` (screenshots): draws everything larger, like a high-DPI screen
+        if let Some(z) = std::env::var("UI_TEST_ZOOM").ok().and_then(|z| z.parse::<f32>().ok()) {
+            ctx.set_zoom_factor(z);
+        }
         // `--open <name>` (demo/testing): start with that chat open
         let args: Vec<String> = std::env::args().collect();
         let open = args.iter().position(|a| a == "--open").and_then(|i| args.get(i + 1)).and_then(|q| {

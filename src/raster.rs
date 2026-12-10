@@ -169,6 +169,15 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
         if minx >= maxx || miny >= maxy {
             continue;
         }
+        // Work relative to the bounding box: edge functions of window coordinates (a few
+        // thousand px at 150% scaling) lose enough f32 precision to pull texture lookups
+        // into neighboring glyphs of the font atlas.
+        let (ox, oy) = (minx as f32, miny as f32);
+        let (mut a, mut b, mut c) = (a, b, c);
+        for p in [&mut a, &mut b, &mut c] {
+            p.x -= ox;
+            p.y -= oy;
+        }
 
         // Edge functions e(p) = A*x + B*y + C, positive inside.
         // e0 is opposite a (edge b->c), e1 opposite b (c->a), e2 opposite c (a->b).
@@ -196,10 +205,10 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
         }
 
         for y in miny..maxy {
-            let py = y as f32 + 0.5;
+            let py = (y - miny) as f32 + 0.5;
             // Find the span [lo, hi) of x where all edge functions are >= 0.
-            let mut lo = minx as f32;
-            let mut hi = maxx as f32;
+            let mut lo = 0.0f32;
+            let mut hi = (maxx - minx) as f32;
             let mut empty = false;
             for (ea, eb, ec) in e {
                 let k = eb * py + ec; // e = ea*x + k
@@ -214,11 +223,11 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
             if empty || lo >= hi {
                 continue;
             }
-            let x0 = (lo.floor().max(minx as f32)) as usize;
-            let x1 = (hi.ceil() as usize).min(maxx);
+            let x0 = lo.floor().max(0.0) as usize + minx;
+            let x1 = (hi.ceil().max(0.0) as usize + minx).min(maxx);
             let row = y * t.w;
             let weights = |x: usize| {
-                let px = x as f32 + 0.5;
+                let px = (x - minx) as f32 + 0.5;
                 (
                     e[0].0 * px + e[0].1 * py + e[0].2,
                     e[1].0 * px + e[1].1 * py + e[1].2,
@@ -249,15 +258,14 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
                 let src = match solid_px {
                     Some(s) => s,
                     None => {
-                        let (l0, l1, l2) = (w0 * inv_area, w1 * inv_area, w2 * inv_area);
-                        let u = a.u * l0 + b.u * l1 + c.u * l2;
-                        let v = a.v * l0 + b.v * l1 + c.v * l2;
-                        let col = [
-                            (a.c[0] * l0 + b.c[0] * l1 + c.c[0] * l2 + 0.5) as u8,
-                            (a.c[1] * l0 + b.c[1] * l1 + c.c[1] * l2 + 0.5) as u8,
-                            (a.c[2] * l0 + b.c[2] * l1 + c.c[2] * l2 + 0.5) as u8,
-                            (a.c[3] * l0 + b.c[3] * l1 + c.c[3] * l2 + 0.5) as u8,
-                        ];
+                        let _ = w0;
+                        // from vertex a, so weights that don't sum to exactly 1 can't scale the
+                        // (large) absolute atlas coordinates
+                        let (l1, l2) = (w1 * inv_area, w2 * inv_area);
+                        let u = a.u + (b.u - a.u) * l1 + (c.u - a.u) * l2;
+                        let v = a.v + (b.v - a.v) * l1 + (c.v - a.v) * l2;
+                        let ch = |i: usize| (a.c[i] + (b.c[i] - a.c[i]) * l1 + (c.c[i] - a.c[i]) * l2 + 0.5).clamp(0.0, 255.0) as u8;
+                        let col = [ch(0), ch(1), ch(2), ch(3)];
                         modulate(tex.sample(u, v), col)
                     }
                 };
@@ -298,5 +306,33 @@ mod tests {
             let s: String = (0..20).map(|y| (0..20).map(|x| if buf[y*20+x] & 0xff > 200 { '#' } else if buf[y*20+x] != 0 { '+' } else { '.' }).collect::<String>() + "\n").collect();
             assert!(corner & 0xff < 120, "corner filled at {c:?}\n{s}");
         }
+    }
+    /// A glyph-sized quad far from the window origin, on a wide atlas (like text at 150%
+    /// scaling): every pixel must come from its own atlas cell, not a neighbor's.
+    #[test]
+    fn textured_quads_far_from_the_origin_sample_their_own_cell() {
+        let (aw, ah) = (8192usize, 4usize);
+        // atlas: white in cells [4000, 4016), red everywhere else
+        let px: Vec<Color32> = (0..aw * ah).map(|i| if (4000..4016).contains(&(i % aw)) { Color32::WHITE } else { Color32::RED }).collect();
+        let mut tex = Textures::default();
+        tex.set(TextureId::Managed(0), &ImageDelta::full(egui::ColorImage::new([aw, ah], px), Default::default()));
+        let (w, h) = (2400usize, 1400usize);
+        let ppp = 1.5;
+        let mut bad = vec![];
+        for k in 0..400 {
+            // glyph positions in points, with the odd fractions real text has
+            let (x, y) = (1000.0 + k as f32 * 1.37 + 0.113, 700.0 + (k % 37) as f32 * 4.71 + 0.291);
+            let mut mesh = egui::epaint::Mesh::default();
+            let uv = Rect::from_min_max(pos2(4000.0 / aw as f32, 0.0), pos2(4016.0 / aw as f32, 1.0));
+            mesh.add_rect_with_uv(Rect::from_min_size(pos2(x, y), egui::vec2(16.0 / ppp, 4.0 / ppp)), uv, Color32::WHITE);
+            let prims = vec![egui::epaint::ClippedPrimitive { clip_rect: Rect::from_min_size(Pos2::ZERO, egui::vec2(w as f32, h as f32)), primitive: Primitive::Mesh(mesh) }];
+            let mut buf = vec![0u32; w * h];
+            let mut target = Target { buf: &mut buf, w, h };
+            paint(&mut target, &tex, &prims, ppp);
+            if buf.iter().any(|&p| p == 0xff0000) {
+                bad.push((x, y));
+            }
+        }
+        assert!(bad.is_empty(), "{} of 400 quads sampled outside their cell, e.g. at {:?}", bad.len(), bad.first());
     }
 }
