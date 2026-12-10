@@ -77,13 +77,13 @@ pub fn store() -> Store {
     c.upsert(st);
     s.chats.insert(dana.into(), c);
 
-    // A group with Hebrew and several senders
+    // A family group with several senders
     let g = "120363000000000001@g.us";
-    let mut c = Chat { id: g.into(), name: "משפחה 👨‍👩‍👧‍👦".into(), unread: 5, ..Default::default() };
-    c.upsert(mk(false, "972503333333@s.whatsapp.net", 7200, "מי מגיע לארוחת שישי?"));
-    c.upsert(mk(false, "972502222222@s.whatsapp.net", 7000, "אני! אביא קינוח 🍰"));
-    c.upsert(mk(false, "972504444444@s.whatsapp.net", 6900, "גם אני, נגיע ב-19:30"));
-    let mut mine = mk(true, "", 6000, "מגיע, אביא יין 🍷");
+    let mut c = Chat { id: g.into(), name: "Family 🏡".into(), unread: 5, ..Default::default() };
+    c.upsert(mk(false, "972503333333@s.whatsapp.net", 7200, "Who's coming to Friday dinner?"));
+    c.upsert(mk(false, "972502222222@s.whatsapp.net", 7000, "Me! I'll bring dessert 🍰"));
+    c.upsert(mk(false, "972504444444@s.whatsapp.net", 6900, "Us too, we'll be there at 19:30"));
+    let mut mine = mk(true, "", 6000, "Coming, I'll bring wine 🍷");
     mine.reactions.push(("972503333333@s.whatsapp.net".into(), "👍".into()));
     mine.reactions.push(("972502222222@s.whatsapp.net".into(), "👍".into()));
     c.upsert(mine);
@@ -91,7 +91,7 @@ pub fn store() -> Store {
     doc.kind = Kind::Document;
     doc.media = Some(Media { file_name: "Recipe - Grandma's cake.pdf".into(), size: 245_000, ..Default::default() });
     c.upsert(doc);
-    c.upsert(mk(false, "972503333333@s.whatsapp.net", 1400, "Here is the recipe, mixed English and עברית works too"));
+    c.upsert(mk(false, "972503333333@s.whatsapp.net", 1400, "Here is the recipe, in case anyone wants to bake it"));
     s.chats.insert(g.into(), c);
 
     // Pinned chat with yourself
@@ -121,8 +121,8 @@ pub fn store() -> Store {
 
     let mom = "972503333333@s.whatsapp.net";
     let mut c = Chat { id: mom.into(), ..Default::default() };
-    c.upsert(mk(false, mom, 9 * day, "תתקשר כשאתה יכול ❤️"));
-    let mut m = mk(true, "", 9 * day - 100, "בסדר אמא");
+    c.upsert(mk(false, mom, 9 * day, "Call me when you can ❤️"));
+    let mut m = mk(true, "", 9 * day - 100, "Will do, Mom");
     m.status = Status::Read;
     c.upsert(m);
     s.chats.insert(mom.into(), c);
@@ -170,7 +170,7 @@ pub fn live_event(n: u32) -> Vec<crate::net::Net> {
         0 => vec![Net::Typing { chat: dana.clone(), who: dana.clone(), on: true }],
         1 => vec![Net::Items { items: vec![(dana.clone(), Item::New(msg(&dana, &format!("message number {n} 🙂"))))], live: true }],
         2 => vec![Net::Typing { chat: fam.clone(), who: mom.clone(), on: true }],
-        3 => vec![Net::Items { items: vec![(fam.clone(), Item::New(msg(&mom, &format!("הודעה מספר {n} in Hebrew and English"))))], live: true }],
+        3 => vec![Net::Items { items: vec![(fam.clone(), Item::New(msg(&mom, &format!("family message {n}"))))], live: true }],
         4 => vec![Net::Receipt { chat: dana.clone(), ids: vec!["DEMO0005".into()], status: Status::Read }],
         _ => vec![Net::Items { items: vec![(mom.clone(), Item::New(msg(&mom, "📷")))], live: true }],
     }

@@ -11,7 +11,7 @@ No Electron, no WebView, no browser engine, no GPU driver: one ~30 MB `whatsapp.
 <td><img src="docs/screenshots/stickers.png" alt="Sticker picker"><br><sub>Your favorite stickers from the phone</sub></td>
 </tr>
 <tr>
-<td><img src="docs/screenshots/hebrew.png" alt="Right-to-left text"><br><sub>Hebrew and Arabic, mixed with English, files and reactions</sub></td>
+<td><img src="docs/screenshots/group.png" alt="Group chat"><br><sub>Group chats with files, reactions and sender names</sub></td>
 <td><img src="docs/screenshots/search.png" alt="Search"><br><sub>Search chats, contacts and messages</sub></td>
 </tr>
 </table>
