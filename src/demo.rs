@@ -78,7 +78,7 @@ pub fn store() -> Store {
     c.upsert(vm);
     let mut st = mk(false, dana, 400, "");
     st.kind = Kind::Sticker;
-    st.media = Some(Media { hash: "demo-3".into(), w: 512, h: 512, ..Default::default() });
+    st.media = Some(Media { hash: "demo-anim".into(), w: 512, h: 512, ..Default::default() });
     c.upsert(st);
     s.chats.insert(dana.into(), c);
 
@@ -232,8 +232,13 @@ from a history sync"),
 }
 
 /// Made-up sticker art for `--demo`: a round face in a color picked by the hash.
+/// `--demo`'s animated sticker: the face cycling through colors.
+pub fn sticker_frames(hash: &str) -> Option<Vec<(egui::ColorImage, u32)>> {
+    (hash == "demo-anim").then(|| (0..6).filter_map(|i| sticker_image(&format!("demo-{}", (3 + i) % 6)).map(|f| (f, 150))).collect())
+}
+
 pub fn sticker_image(hash: &str) -> Option<egui::ColorImage> {
-    let n: usize = hash.trim_start_matches("demo-").parse().ok()?;
+    let n: usize = if hash == "demo-anim" { 3 } else { hash.trim_start_matches("demo-").parse().ok()? };
     let colors = [[255, 196, 0], [255, 112, 67], [102, 187, 106], [66, 165, 245], [171, 71, 188], [255, 202, 40]];
     let c = colors[n % colors.len()];
     let size = 128usize;

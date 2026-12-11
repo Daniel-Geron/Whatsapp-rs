@@ -13,6 +13,7 @@ use egui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -157,6 +158,17 @@ pub struct App {
     avatars: HashMap<String, Avatar>,
     avatar_fetches: usize,
     thumbs: HashMap<String, Option<TextureHandle>>,
+    /// Animated stickers: frames by sticker hash, kept only while one is playing.
+    anim_frames: HashMap<String, Rc<Vec<(TextureHandle, u32)>>>,
+    /// Decoded off the UI thread; None when the file isn't animated after all.
+    anim_decoded: Arc<std::sync::Mutex<HashMap<String, Option<Vec<(egui::ColorImage, u32)>>>>>,
+    anim_decoding: HashSet<String>,
+    /// Sticker hashes known to be still pictures.
+    anim_still: HashSet<String>,
+    /// Stickers on screen that are playing: place -> (hash, started, last pass drawn).
+    anim_playing: HashMap<String, (String, Instant, u64)>,
+    /// Places that played their turn (they play again when hovered).
+    anim_played: HashSet<String>,
     viewer: Option<Viewer>,
     notices: Vec<(String, Instant)>,
     last_save: Instant,
@@ -473,6 +485,12 @@ impl App {
             avatars: HashMap::new(),
             avatar_fetches: 0,
             thumbs: HashMap::new(),
+            anim_frames: HashMap::new(),
+            anim_decoded: Default::default(),
+            anim_decoding: HashSet::new(),
+            anim_still: HashSet::new(),
+            anim_playing: HashMap::new(),
+            anim_played: HashSet::new(),
             viewer: None,
             notices: vec![],
             last_save: Instant::now(),
@@ -1709,7 +1727,9 @@ impl App {
                     if resp.hovered() {
                         ui.painter().rect_filled(r, 8.0, pal.selected);
                     }
-                    match self.sticker_tex(&s.hash, &s.proto) {
+                    let place = format!("picker/{}", s.hash);
+                    let frame = if resp.hovered() { self.sticker_anim(ui.ctx(), &place, &s.hash, true) } else { None };
+                    match frame.or_else(|| self.sticker_tex(&s.hash, &s.proto)) {
                         Some(t) => {
                             let sz = t.size_vec2();
                             let k = 66.0 / sz.x.max(sz.y).max(1.0);
@@ -1766,6 +1786,90 @@ impl App {
             }
         }
         None
+    }
+
+    /// The current frame of an animated sticker shown at `place` (a message, or the picker).
+    /// Each place plays for a few seconds (at least once through) and then rests on its
+    /// first frame; `replay` (hovering it) plays it again. None: show the still picture.
+    fn sticker_anim(&mut self, ctx: &egui::Context, place: &str, hash: &str, replay: bool) -> Option<TextureHandle> {
+        if hash.is_empty() || self.anim_still.contains(hash) {
+            return None;
+        }
+        if self.anim_played.contains(place) {
+            if !replay {
+                return None;
+            }
+            self.anim_played.remove(place);
+        }
+        if !self.anim_frames.contains_key(hash) {
+            let done = self.anim_decoded.lock().ok().and_then(|mut d| d.remove(hash));
+            match done {
+                Some(Some(frames)) => {
+                    let tex = frames.into_iter().enumerate().map(|(i, (img, ms))| (self.ctx_load(&format!("anim-{hash}-{i}"), img), ms)).collect();
+                    self.anim_decoding.remove(hash);
+                    self.anim_frames.insert(hash.to_string(), Rc::new(tex));
+                }
+                Some(None) => {
+                    self.anim_decoding.remove(hash);
+                    self.anim_still.insert(hash.to_string());
+                    return None;
+                }
+                None => {
+                    if self.anim_decoding.insert(hash.to_string()) {
+                        let bytes = if self.demo { None } else { std::fs::read(media::sticker_path(hash)).ok() };
+                        if !self.demo && bytes.as_ref().is_none_or(|b| !media::webp_animated(b)) {
+                            // not downloaded yet: try again later
+                            self.anim_decoding.remove(hash);
+                            if bytes.is_some() {
+                                self.anim_still.insert(hash.to_string());
+                            }
+                            return None;
+                        }
+                        let (out, ctx, h) = (self.anim_decoded.clone(), ctx.clone(), hash.to_string());
+                        std::thread::spawn(move || {
+                            let frames = match bytes {
+                                Some(b) => media::decode_frames(&b, 192, 240),
+                                None => crate::demo::sticker_frames(&h),
+                            };
+                            if let Ok(mut o) = out.lock() {
+                                o.insert(h, frames);
+                            }
+                            ctx.request_repaint();
+                        });
+                    }
+                    return None;
+                }
+            }
+        }
+        let frames = self.anim_frames.get(hash)?.clone();
+        let total: u32 = frames.iter().map(|f| f.1).sum::<u32>().max(1);
+        let pass = ctx.cumulative_pass_nr();
+        let e = self.anim_playing.entry(place.to_string()).or_insert_with(|| (hash.to_string(), Instant::now(), pass));
+        e.2 = pass;
+        let t = e.1.elapsed().as_millis() as u64;
+        // a few seconds, and never less than once through
+        let turns = 3000u64.div_ceil(total as u64).max(1);
+        if t >= turns * total as u64 {
+            self.anim_playing.remove(place);
+            self.anim_played.insert(place.to_string());
+            self.free_anims();
+            return None;
+        }
+        let mut at = (t % total as u64) as u32;
+        for (tex, ms) in frames.iter() {
+            if at < *ms {
+                ctx.request_repaint_after(Duration::from_millis((ms - at) as u64));
+                return Some(tex.clone());
+            }
+            at -= ms;
+        }
+        frames.last().map(|f| f.0.clone())
+    }
+
+    /// Stops a sticker that left the screen, and drops frames nothing is playing.
+    fn free_anims(&mut self) {
+        let playing: HashSet<&String> = self.anim_playing.values().map(|(h, ..)| h).collect();
+        self.anim_frames.retain(|h, _| playing.contains(h));
     }
 
     fn ctx_load(&self, name: &str, img: egui::ColorImage) -> TextureHandle {
@@ -3252,6 +3356,13 @@ impl App {
         let x = if m.from_me { row.right() - 24.0 - size.x } else { row.left() + 24.0 };
         let b = Rect::from_min_size(pos2(x, row.top()), size);
         let resp = ui.interact(b, Id::new(("bubble", chat, &m.id)), Sense::click());
+        if m.kind == Kind::Sticker && ui.is_rect_visible(b) {
+            if let Some(md) = &media {
+                if let Some(t) = self.sticker_anim(ui.ctx(), &format!("{chat}/{}", m.id), &md.hash, resp.hovered()) {
+                    thumb_tex = Some(t);
+                }
+            }
+        }
         let fill = if m.kind == Kind::System {
             pal.system
         } else if sticker_bare {
@@ -4616,6 +4727,13 @@ impl crate::backend::App for App {
     fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.pal = theme::pal(ctx.global_style().visuals.dark_mode);
+        // stickers not drawn last pass scrolled away (or their chat closed): stop them
+        let pass = ctx.cumulative_pass_nr();
+        let before = self.anim_playing.len();
+        self.anim_playing.retain(|_, (.., seen)| *seen + 2 >= pass);
+        if self.anim_playing.len() != before {
+            self.free_anims();
+        }
         // before the composer, so Enter and Escape go to the preview
         self.attach_ui(&ctx);
         let mut actions = vec![];

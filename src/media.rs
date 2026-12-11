@@ -60,6 +60,25 @@ pub fn sticker_path(hash: &str) -> std::path::PathBuf {
 }
 
 /// An animated WebP has the animation flag in its VP8X header.
+/// The frames of an animated WebP (each the whole picture), scaled to fit `max`, with how
+/// long each shows in milliseconds. At most `limit` frames.
+pub fn decode_frames(bytes: &[u8], max: u32, limit: usize) -> Option<Vec<(egui::ColorImage, u32)>> {
+    use image::AnimationDecoder;
+    let dec = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let mut out = vec![];
+    for f in dec.into_frames().take(limit) {
+        let f = f.ok()?;
+        let (n, d) = f.delay().numer_denom_ms();
+        let ms = (n / d.max(1)).max(20);
+        let img = image::DynamicImage::ImageRgba8(f.into_buffer());
+        let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        out.push((egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), ms));
+    }
+    (out.len() > 1).then_some(out)
+}
+
 pub fn webp_animated(b: &[u8]) -> bool {
     b.len() > 21 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" && &b[12..16] == b"VP8X" && b[20] & 0x02 != 0
 }
@@ -116,5 +135,34 @@ mod tests {
         assert!(p[0] > 240 && p[1] > 240 && p[2] > 240, "transparent became {p:?}");
         assert!(s.preview.is_some());
         let _ = std::fs::remove_file(&s.files[0]);
+    }
+
+    #[test]
+    #[ignore = "reads the local sticker cache"]
+    fn decodes_cached_animated_stickers() {
+        let dir = crate::store::data_dir().join("stickers");
+        let (mut n, mut frames) = (0, 0);
+        let t = std::time::Instant::now();
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let b = std::fs::read(e.path()).unwrap();
+            if super::webp_animated(&b) {
+                match super::decode_frames(&b, 192, 240) {
+                    Some(f) => {
+                        n += 1;
+                        frames += f.len();
+                    }
+                    None => {
+                        use image::AnimationDecoder;
+                        let d = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&b[..]));
+                        let why = match d {
+                            Err(e) => format!("open: {e}"),
+                            Ok(d) => d.into_frames().enumerate().find_map(|(i, f)| f.err().map(|e| format!("frame {i}: {e}"))).unwrap_or("one frame".into()),
+                        };
+                        println!("FAIL {:?}: {why}", e.path().file_name().unwrap());
+                    }
+                }
+            }
+        }
+        println!("{n} animated stickers, {frames} frames, {:?}", t.elapsed());
     }
 }
