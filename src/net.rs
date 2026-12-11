@@ -37,6 +37,8 @@ pub enum Net {
     FavSticker { hash: String, proto: Vec<u8>, ts: i64, on: bool },
     /// The phone's favorite stickers were fetched.
     StickersSynced,
+    /// A message was deleted for me on another device.
+    DeletedForMe { chat: String, id: String },
     Lid { lid: String, pn: String },
     Groups(Vec<(String, String)>),
     ChatMeta { jid: String, meta: Meta },
@@ -83,6 +85,8 @@ pub enum ChatAct {
     /// Disappearing messages timer in seconds (0 = off).
     Ephemeral(u32),
     Star { id: String, sender: String, from_me: bool, on: bool },
+    /// Delete a message on this device and the phone, not for anyone else.
+    DeleteForMe { id: String, sender: String, from_me: bool, ts: i64 },
 }
 
 pub enum Meta {
@@ -205,25 +209,23 @@ impl Conn {
         self.client().map(|c| c.generate_message_id().to_string())
     }
 
-    pub fn send_text(&self, chat: String, id: String, text: String, quote: Option<(Quote, bool)>, link: Option<crate::store::LinkPreview>, ephemeral: u32) {
+    pub fn send_text(&self, chat: String, id: String, text: String, quote: Option<(Quote, bool)>, mentions: Vec<String>, link: Option<crate::store::LinkPreview>, ephemeral: u32) {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         self.rt.spawn(async move {
-            let msg = match quote {
-                Some((q, _from_me)) => {
-                    let mut ctx = wa::ContextInfo::default();
-                    ctx.stanza_id = Some(q.id.clone());
-                    if !q.sender.is_empty() {
-                        ctx.participant = Some(q.sender.clone());
-                    }
-                    let mut quoted = wa::Message::default();
-                    quoted.conversation = Some(q.text.clone());
-                    ctx.quoted_message = MessageField::some(quoted);
-                    wa::Message::text_with_context(text, ctx)
+            let mut ctx = wa::ContextInfo::default();
+            if let Some((q, _from_me)) = &quote {
+                ctx.stanza_id = Some(q.id.clone());
+                if !q.sender.is_empty() {
+                    ctx.participant = Some(q.sender.clone());
                 }
-                None => wa::Message::text(text),
-            };
+                let mut quoted = wa::Message::default();
+                quoted.conversation = Some(q.text.clone());
+                ctx.quoted_message = MessageField::some(quoted);
+            }
+            ctx.mentioned_jid = mentions;
+            let msg = if quote.is_some() || !ctx.mentioned_jid.is_empty() { wa::Message::text_with_context(text, ctx) } else { wa::Message::text(text) };
             let msg = match link {
                 Some(l) => with_link_preview(msg, &l),
                 None => msg,
@@ -590,6 +592,12 @@ impl Conn {
                         let r = MessageRef::new(&j, mid, sj.as_ref(), *from_me).map_err(|e| s(&e))?;
                         if *on { client.chat_actions().star_message(&r).await } else { client.chat_actions().unstar_message(&r).await }.map_err(|e| s(&e))
                     }
+                    ChatAct::DeleteForMe { id, sender, from_me, ts } => {
+                        let sj = sender.parse::<Jid>().ok();
+                        let mid = MessageId::try_from(id.as_str()).map_err(|e| s(&e))?;
+                        let r = MessageRef::new(&j, mid, sj.as_ref(), *from_me).map_err(|e| s(&e))?;
+                        client.chat_actions().delete_message_for_me(&r, true, Some(*ts)).await.map_err(|e| s(&e))
+                    }
                 }
             }
             .await;
@@ -604,6 +612,7 @@ impl Conn {
                     ChatAct::Remove(_) => "remove the member",
                     ChatAct::Ephemeral(_) => "change disappearing messages",
                     ChatAct::Star { .. } => "star the message",
+                    ChatAct::DeleteForMe { .. } => "delete the message on your phone",
                 };
                 let _ = tx.send(Net::Error(format!("Couldn't {what}: {e}")));
             } else if matches!(act, ChatAct::Add(_) | ChatAct::Remove(_) | ChatAct::Ephemeral(_) | ChatAct::Block(_)) {
@@ -1096,6 +1105,9 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
         Event::PinUpdate(p) => {
             let pinned = if p.action.pinned.unwrap_or(false) { p.timestamp.as_secs() } else { 0 };
             emit(Net::ChatMeta { jid: jid_str(&p.jid), meta: Meta::Pinned(pinned) });
+        }
+        Event::DeleteMessageForMeUpdate(d) => {
+            emit(Net::DeletedForMe { chat: jid_str(&d.chat_jid), id: d.message_id.clone() });
         }
         Event::ArchiveUpdate(a) => {
             emit(Net::ChatMeta { jid: jid_str(&a.jid), meta: Meta::Archived(a.action.archived.unwrap_or(false)) });
@@ -1679,6 +1691,7 @@ Open WhatsApp on your phone to join.");
         ctx = None;
     }
     let (q, fwd) = ctx_quote(ctx);
+    out.mentions = ctx.map(|c| c.mentioned_jid.clone()).unwrap_or_default();
     out.quote = q;
     out.forwarded = fwd;
     Some(Item::New(out))

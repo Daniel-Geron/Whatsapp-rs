@@ -217,22 +217,49 @@ pub fn galley(p: &Painter, text: &str, font: FontId, color: Color32, width: f32,
     p.layout_job(job(p, text, TextFormat::simple(font, color), width, max_rows))
 }
 
-/// Like [`galley`], with links colored `link` and underlined. Also returns every link as
-/// (character range in the galley's text, URL), for [`link_at`].
-pub fn galley_links(p: &Painter, text: &str, font: FontId, color: Color32, link: Color32, width: f32, max_rows: usize) -> (Arc<Galley>, Vec<(std::ops::Range<usize>, String)>) {
-    let mut job = job(p, text, TextFormat::simple(font, color), width, max_rows);
-    // found in the laid-out text itself: a link is one left-to-right word, so it stays whole
-    let found = crate::links::find(&job.text);
-    if found.is_empty() {
+/// What a click on part of a message opens.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Url(String),
+    /// A mentioned person's JID.
+    Person(String),
+}
+
+/// Colors for [`galley_rich`].
+pub struct RichColors {
+    pub text: Color32,
+    pub link: Color32,
+    pub mention: Color32,
+}
+
+/// Lays out formatted text (see `crate::format`): bold, italic, strikethrough, monospace,
+/// @mentions, and links (found here). Also returns the clickable parts as (character range
+/// in the galley's text, target), for [`link_at`].
+pub fn galley_rich(p: &Painter, rich: &crate::format::Rich, font: FontId, colors: &RichColors, width: f32, max_rows: usize) -> (Arc<Galley>, Vec<(std::ops::Range<usize>, Target)>) {
+    let mut job = job(p, &rich.text, TextFormat::simple(font.clone(), colors.text), width, max_rows);
+    // where the parts ended up: the same bytes, unless right-to-left text was reordered
+    let same = job.text == rich.text;
+    let mut used: Vec<std::ops::Range<usize>> = vec![];
+    let mut locate = |r: &std::ops::Range<usize>| -> Option<std::ops::Range<usize>> {
+        if same {
+            return Some(r.clone());
+        }
+        let found = find_wrapped(&job.text, &rich.text[r.clone()], &used)?;
+        used.push(found.clone());
+        Some(found)
+    };
+    let styled: Vec<(std::ops::Range<usize>, crate::format::Style)> = rich.spans.iter().filter_map(|(r, st)| locate(r).map(|r| (r, *st))).collect();
+    let mentions: Vec<(std::ops::Range<usize>, String)> = rich.mentions.iter().filter_map(|(r, j)| locate(r).map(|r| (r, j.clone()))).collect();
+    let links: Vec<(std::ops::Range<usize>, String)> = crate::links::find(&job.text).into_iter().filter(|(r, _)| !mentions.iter().any(|(m, _)| m.start < r.end && r.start < m.end)).collect();
+    if styled.is_empty() && mentions.is_empty() && links.is_empty() {
         return (p.layout_job(job), vec![]);
     }
+    let edges: Vec<usize> = styled.iter().map(|x| &x.0).chain(mentions.iter().map(|x| &x.0)).chain(links.iter().map(|x| &x.0)).flat_map(|r| [r.start, r.end]).collect();
     let mut sections = vec![];
     for sec in std::mem::take(&mut job.sections) {
         let (a, b) = (sec.byte_range.start.0, sec.byte_range.end.0);
         let mut cuts = vec![a, b];
-        for (r, _) in &found {
-            cuts.extend([r.start, r.end].into_iter().filter(|&c| c > a && c < b));
-        }
+        cuts.extend(edges.iter().copied().filter(|&c| c > a && c < b));
         cuts.sort_unstable();
         cuts.dedup();
         for (i, w) in cuts.windows(2).enumerate() {
@@ -241,21 +268,63 @@ pub fn galley_links(p: &Painter, text: &str, font: FontId, color: Color32, link:
             if i > 0 {
                 piece.leading_space = 0.0;
             }
-            if found.iter().any(|(r, _)| r.start <= w[0] && w[1] <= r.end) {
-                piece.format.color = link;
-                piece.format.underline = egui::Stroke::new(1.0, link);
+            let inside = |r: &std::ops::Range<usize>| r.start <= w[0] && w[1] <= r.end;
+            let f = &mut piece.format;
+            for (_, st) in styled.iter().filter(|(r, _)| inside(r)) {
+                if st.bold {
+                    f.font_id = crate::theme::bold(font.size);
+                }
+                if st.mono {
+                    f.font_id = FontId::monospace(font.size * 0.95);
+                }
+                f.italics |= st.italic;
+                if st.strike {
+                    f.strikethrough = egui::Stroke::new(1.0, colors.text);
+                }
+            }
+            if mentions.iter().any(|(r, _)| inside(r)) {
+                f.color = colors.mention;
+            } else if links.iter().any(|(r, _)| inside(r)) {
+                f.color = colors.link;
+                f.underline = egui::Stroke::new(1.0, colors.link);
             }
             sections.push(piece);
         }
     }
     job.sections = sections;
     let chars = |b: usize| job.text[..b].chars().count();
-    let links = found.into_iter().map(|(r, u)| (chars(r.start)..chars(r.end), u)).collect();
-    (p.layout_job(job), links)
+    let mut targets: Vec<(std::ops::Range<usize>, Target)> = links.into_iter().map(|(r, u)| (chars(r.start)..chars(r.end), Target::Url(u))).collect();
+    targets.extend(mentions.into_iter().map(|(r, j)| (chars(r.start)..chars(r.end), Target::Person(j))));
+    (p.layout_job(job), targets)
+}
+
+/// The first place `needle` occurs in `hay` (a space in it may have become a line break)
+/// that doesn't overlap `used`.
+fn find_wrapped(hay: &str, needle: &str, used: &[std::ops::Range<usize>]) -> Option<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    let first = needle.chars().next()?;
+    for (i, _) in hay.match_indices(first) {
+        let mut h = hay[i..].chars();
+        let mut len = 0;
+        let ok = needle.chars().all(|n| match h.next() {
+            Some(c) if c == n || (n == ' ' && c == '\n') => {
+                len += c.len_utf8();
+                true
+            }
+            _ => false,
+        });
+        let r = i..i + len;
+        if ok && !used.iter().any(|u| u.start < r.end && r.start < u.end) {
+            return Some(r);
+        }
+    }
+    None
 }
 
 /// The link under `pos` (relative to where the galley is drawn), if any.
-pub fn link_at<'a>(g: &Galley, links: &'a [(std::ops::Range<usize>, String)], pos: egui::Vec2) -> Option<&'a str> {
+pub fn link_at<'a>(g: &Galley, links: &'a [(std::ops::Range<usize>, Target)], pos: egui::Vec2) -> Option<&'a Target> {
     if links.is_empty() {
         return None;
     }
@@ -265,7 +334,7 @@ pub fn link_at<'a>(g: &Galley, links: &'a [(std::ops::Range<usize>, String)], po
             if r.contains(pos.to_pos2()) {
                 // the cursor just left of this glyph is its character's index
                 let c = g.cursor_from_pos(egui::vec2(r.left() + r.width() * 0.25, r.center().y)).index.0;
-                return links.iter().find(|(lr, _)| lr.contains(&c)).map(|(_, u)| u.as_str());
+                return links.iter().find(|(lr, _)| lr.contains(&c)).map(|(_, t)| t);
             }
         }
     }

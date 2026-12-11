@@ -126,6 +126,9 @@ pub struct Msg {
     /// The preview card of a link in the text (made by the sender's app).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkPreview>,
+    /// People @mentioned in the text (their JIDs; the text has "@" + the JID's number).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -192,7 +195,8 @@ impl Msg {
             Kind::Poll => "📊 Poll",
             _ => "",
         };
-        let text = self.text.lines().next().unwrap_or("").trim();
+        let text = crate::format::plain(self.text.lines().next().unwrap_or("").trim());
+        let text = text.as_str();
         match (label.is_empty(), text.is_empty()) {
             (true, _) => text.to_string(),
             (false, true) => {
@@ -242,6 +246,9 @@ pub struct Chat {
     pub last_ts: i64,
     #[serde(default)]
     pub messages: Vec<Msg>,
+    /// Messages deleted for me: history sync must not bring them back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<String>,
     /// Typing indicator: (who, until unix secs). Not saved.
     #[serde(skip)]
     pub typing: Option<(String, i64)>,
@@ -271,7 +278,27 @@ impl Chat {
     }
 
     /// Inserts or replaces a message, keeping time order. Returns true if it was new.
+    /// Removes a message here only ("Delete for me"); true if it was here.
+    pub fn delete_for_me(&mut self, id: &str) -> bool {
+        if !self.deleted.iter().any(|d| d == id) {
+            self.deleted.push(id.to_string());
+            if self.deleted.len() > 1000 {
+                self.deleted.remove(0);
+            }
+        }
+        match self.find(id) {
+            Some(i) => {
+                self.messages.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn upsert(&mut self, m: Msg) -> bool {
+        if self.deleted.contains(&m.id) {
+            return false;
+        }
         if let Some(i) = self.find(&m.id) {
             let old = &mut self.messages[i];
             // keep things learned later (receipts, reactions, edits, downloads)

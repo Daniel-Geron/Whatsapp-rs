@@ -196,7 +196,14 @@ pub fn font_definitions() -> FontDefinitions {
         }
     }
     fonts.families.insert(FontFamily::Proportional, prop.clone());
-    fonts.families.insert(FontFamily::Monospace, prop);
+    // `code` and ```blocks``` in messages
+    let mut mono = vec![];
+    if let Some(b) = read_first(&["consola.ttf", "cour.ttf"]) {
+        fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(b)));
+        mono.push("mono".to_string());
+    }
+    mono.extend(prop.iter().cloned());
+    fonts.families.insert(FontFamily::Monospace, mono);
     fonts.families.insert(FontFamily::Name("bold".into()), boldf);
     fonts
 }

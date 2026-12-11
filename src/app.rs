@@ -75,6 +75,10 @@ enum Action {
     Copy(String),
     Edit(String, String),
     Delete(String, String),
+    /// Delete a message on this computer and the phone only.
+    DeleteForMe(String, String),
+    /// "Delete message?": (chat, id, can delete for everyone).
+    AskDelete(String, String, bool),
     Download(String, String, bool),
     OpenFile(PathBuf),
     View(String, String),
@@ -185,6 +189,11 @@ pub struct App {
     /// Sections of the sticker picker, built when it opens.
     sticker_list: Option<Vec<(&'static str, Vec<StickerRef>)>>,
     sticker_fetching: HashSet<String>,
+    /// "@Name"s picked in a group's draft: chat -> ("@Name", JID).
+    draft_mentions: HashMap<String, Vec<(String, String)>>,
+    /// The highlighted row of the @mention list, and groups whose members were asked for.
+    mention_sel: usize,
+    mention_asked: HashSet<String>,
     /// Link previews for the draft: fetched pages (None: the page has nothing to show).
     link_fetched: Arc<std::sync::Mutex<HashMap<String, Option<LinkPreview>>>>,
     /// The link being typed and since when (fetched once it stays the same for a moment).
@@ -228,6 +237,8 @@ pub struct App {
     contact_q: String,
     /// The contact / group info panel is open next to the chat.
     info_open: bool,
+    /// The side panel last open (drawn while it slides away).
+    side_shown: Side,
     /// Info panel data per chat, as last fetched.
     infos: HashMap<String, ChatInfo>,
 }
@@ -245,6 +256,8 @@ enum Dialog {
     Pick { kind: Pick, items: Vec<(String, String)>, picked: Vec<String>, q: String, subject: String },
     /// "Are you sure?" for blocking, leaving or removing someone.
     Confirm { text: String, button: String, chat: String, act: ChatAct },
+    /// Delete a message: for everyone (when still allowed) or for me.
+    Delete { chat: String, id: String, everyone: bool },
 }
 
 #[derive(Clone)]
@@ -503,6 +516,9 @@ impl App {
             sticker_tab: std::env::args().any(|a| a == "--stickers"),
             sticker_list: None,
             sticker_fetching: HashSet::new(),
+            draft_mentions: HashMap::new(),
+            mention_sel: 0,
+            mention_asked: HashSet::new(),
             link_fetched: Default::default(),
             link_typing: None,
             link_requested: HashSet::new(),
@@ -532,6 +548,7 @@ impl App {
             side: Side::Chats,
             contact_q: String::new(),
             info_open: false,
+            side_shown: Side::NewChat,
             infos: HashMap::new(),
         }
     }
@@ -860,6 +877,13 @@ impl App {
             Net::FavSticker { hash, proto, ts, on } => {
                 if self.store.set_favorite(&hash, proto, ts, on) {
                     self.sticker_list = None;
+                }
+            }
+            Net::DeletedForMe { chat, id } => {
+                let chat = self.store.canon(&chat);
+                if let Some(c) = self.store.chats.get_mut(&chat) {
+                    c.delete_for_me(&id);
+                    self.store.dirty = true;
                 }
             }
             Net::StickersSynced => {
@@ -1215,12 +1239,15 @@ impl App {
             Some((Quote { id: m.id.clone(), sender, text: m.preview() }, m.from_me))
         });
         let link = self.draft_link(&text).and_then(|(_, l)| l);
+        // "@Name" picked from the list goes out as "@number" plus the person's JID
+        let (text, mentions) = self.resolve_mentions(&chat, text);
         let msg = Msg {
             id: id.clone(),
             from_me: true,
             ts: now(),
             text: text.clone(),
             link: link.clone(),
+            mentions: mentions.clone(),
             quote: quote.as_ref().map(|q| q.0.clone()),
             status: if self.demo { Status::Read } else { Status::Pending },
             ..Default::default()
@@ -1231,7 +1258,7 @@ impl App {
         self.drafts.remove(&chat);
         self.stick_bottom = true;
         if let Some(conn) = &self.conn {
-            conn.send_text(chat.clone(), id, text, quote, link, self.store.chats.get(&chat).map_or(0, |c| c.ephemeral));
+            conn.send_text(chat.clone(), id, text, quote, mentions, link, self.store.chats.get(&chat).map_or(0, |c| c.ephemeral));
             conn.typing(chat, false);
         }
         self.typing_sent = None;
@@ -1367,6 +1394,21 @@ impl App {
                 self.store.dirty = true;
                 if let Some(conn) = &self.conn {
                     conn.revoke(c, id, sender, from_me);
+                }
+            }
+            Action::AskDelete(chat, id, everyone) => {
+                self.dialog = Some(Dialog::Delete { chat, id, everyone });
+            }
+            Action::DeleteForMe(c, id) => {
+                let Some(ch) = self.store.chats.get_mut(&c) else { return };
+                let Some(i) = ch.find(&id) else { return };
+                let m = &ch.messages[i];
+                // system lines are made here, so there's nothing to delete on the phone
+                let act = (m.kind != Kind::System).then(|| ChatAct::DeleteForMe { id: id.clone(), sender: m.sender.clone(), from_me: m.from_me, ts: m.ts });
+                ch.delete_for_me(&id);
+                self.store.dirty = true;
+                if let (Some(conn), Some(act)) = (&self.conn, act) {
+                    conn.chat_act(c, act);
                 }
             }
             Action::Download(c, id, to_viewer) => {
@@ -2032,10 +2074,37 @@ impl App {
         let pal = self.pal;
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, pal.panel);
-        if self.side != Side::Chats {
-            self.side_panel(ui, actions);
-            return;
+        // New chat and Starred slide in over the chat list from the left
+        let open = self.side != Side::Chats;
+        if open {
+            self.side_shown = self.side;
         }
+        let t = ease(ui.ctx().animate_bool_with_time(Id::new("side-anim"), open, 0.2));
+        if t < 1.0 {
+            self.chat_list(ui, actions);
+        }
+        if t > 0.0 {
+            let r = rect.translate(vec2(-rect.width() * (1.0 - t), 0.0));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt("side-panel"));
+            c.set_clip_rect(rect);
+            c.painter().rect_filled(r, 0.0, pal.panel);
+            if t < 1.0 {
+                c.painter().vline(r.right(), rect.y_range(), Stroke::new(1.0, pal.line));
+            }
+            let closing = !open;
+            if closing {
+                self.side = self.side_shown;
+            }
+            self.side_panel(&mut c, actions);
+            if closing {
+                self.side = Side::Chats;
+            }
+        }
+    }
+
+    fn chat_list(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let pal = self.pal;
+        let rect = ui.max_rect();
         // header
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), 64.0));
         // new chat
@@ -2556,10 +2625,14 @@ impl App {
         if !self.store.chats.contains_key(&id) {
             self.store.chat(&id);
         }
-        let rect = if self.info_open && rect.width() > 560.0 {
+        // the info panel slides in from the right
+        let t = ease(ui.ctx().animate_bool_with_time(Id::new(("info-anim", &id)), self.info_open, 0.2));
+        let rect = if t > 0.0 && rect.width() > 560.0 {
             let w = (rect.width() * 0.42).clamp(300.0, 400.0);
-            let side = Rect::from_min_max(pos2(rect.right() - w, rect.top()), rect.max);
-            self.info_panel(ui, side, &id, actions);
+            let side = Rect::from_min_size(pos2(rect.right() - w * t, rect.top()), vec2(w, rect.height()));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(side).id_salt("info-panel"));
+            c.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(side.min, rect.max)));
+            self.info_panel(&mut c, side, &id, actions);
             Rect::from_min_max(rect.min, pos2(side.left(), rect.bottom()))
         } else {
             if self.info_open {
@@ -2634,6 +2707,8 @@ impl App {
         ui.painter().rect_filled(msgs, 0.0, pal.chat_bg);
         self.draw_wallpaper(ui, msgs);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(msgs));
+        // a chat fades in when opened
+        child.multiply_opacity(appear(ui.ctx(), Id::new(("chat-in", &id)), 0.16));
         self.messages(&mut child, &id, is_group, actions);
         self.composer(ui, comp, &id, actions);
     }
@@ -3238,7 +3313,9 @@ impl App {
         } else if revoked || poll.is_some() {
             (Some(bidi::galley(&p, &body_text, body_font.clone(), if revoked { pal.dim } else { text_col }, inner_max, usize::MAX)), vec![])
         } else {
-            let (g, l) = bidi::galley_links(&p, &body_text, body_font.clone(), text_col, link_col, inner_max, usize::MAX);
+            let rich = crate::format::parse(&body_text, |d| self.mention(d, &m.mentions));
+            let colors = bidi::RichColors { text: text_col, link: link_col, mention: if pal.dark { theme::hex(0x53bdeb) } else { theme::hex(0x027eb5) } };
+            let (g, l) = bidi::galley_rich(&p, &rich, body_font.clone(), &colors, inner_max, usize::MAX);
             (Some(g), l)
         };
         // the link's preview card
@@ -3523,12 +3600,22 @@ impl App {
             let gx = bidi::draw_x(&g, left, left + cw);
             let gh = g.size().y;
             let at = pos2(gx, y);
-            let hit = resp.hover_pos().and_then(|hp| bidi::link_at(&g, &body_links, hp - at)).map(str::to_string);
+            let hit = resp.hover_pos().and_then(|hp| bidi::link_at(&g, &body_links, hp - at)).cloned();
             p.galley(at, g, text_col);
-            if let Some(url) = hit {
+            if let Some(t) = hit {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 if resp.clicked() && !ui.input(|i| i.modifiers.ctrl) {
-                    let _ = open::that_detached(url);
+                    match t {
+                        bidi::Target::Url(url) => {
+                            let _ = open::that_detached(url);
+                        }
+                        bidi::Target::Person(j) => {
+                            let j = self.store.canon(&j);
+                            if !self.store.is_me(&j) {
+                                actions.push(Action::Open(j));
+                            }
+                        }
+                    }
                 }
             }
             y += gh;
@@ -3593,6 +3680,12 @@ impl App {
         let mid = m.id.clone();
         let starred = m.starred;
         if m.kind == Kind::System || revoked {
+            resp.context_menu(|ui| {
+                ui.set_min_width(170.0);
+                if ui.button(egui::RichText::new(format!("{}   Delete for me", icon::DELETE)).color(pal.danger)).clicked() {
+                    actions.push(Action::AskDelete(chat_s.clone(), mid.clone(), false));
+                }
+            });
             return;
         }
         if resp.double_clicked() {
@@ -3632,8 +3725,8 @@ impl App {
             if can_edit && ui.button(format!("{}   Edit", icon::EDIT)).clicked() {
                 actions.push(Action::Edit(chat_s.clone(), mid.clone()));
             }
-            if can_delete && ui.button(egui::RichText::new(format!("{}   Delete for everyone", icon::DELETE)).color(pal.danger)).clicked() {
-                actions.push(Action::Delete(chat_s.clone(), mid.clone()));
+            if ui.button(egui::RichText::new(format!("{}   Delete", icon::DELETE)).color(pal.danger)).clicked() {
+                actions.push(Action::AskDelete(chat_s.clone(), mid.clone(), can_delete));
             }
             if let Some(url) = first_url(&text) {
                 ui.separator();
@@ -3928,6 +4021,11 @@ impl App {
         let field = Rect::from_min_max(pos2(row.left() + 104.0, row.top() + 10.0), pos2(row.right() - 64.0, row.bottom() - 10.0));
         ui.painter().rect_filled(field, 10.0, if pal.dark { theme::hex(0x2a3942) } else { Color32::WHITE });
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field.shrink2(vec2(12.0, 4.0))));
+        let picks = self.mention_candidates(chat);
+        if self.mention_sel >= picks.len() {
+            self.mention_sel = 0;
+        }
+        let mut pick = None;
         let draft = self.drafts.entry(chat.to_string()).or_default();
         // Enter sends; Shift+Enter is a new line (consumed before the TextEdit sees it)
         let text_id = egui::Id::new(("bidi_edit", "composer"));
@@ -3939,6 +4037,19 @@ impl App {
                 let before = i.events.len();
                 i.events.retain(|e| !matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if !modifiers.shift && !modifiers.ctrl && !modifiers.alt));
                 send = i.events.len() != before;
+                if !picks.is_empty() {
+                    // the @mention list has the keys: Enter or Tab picks, arrows move
+                    if i.consume_key(egui::Modifiers::NONE, Key::Tab) || send {
+                        pick = Some(self.mention_sel);
+                        send = false;
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                        self.mention_sel = (self.mention_sel + 1) % picks.len();
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                        self.mention_sel = (self.mention_sel + picks.len() - 1) % picks.len();
+                    }
+                }
             });
         }
         let before = draft.clone();
@@ -3980,6 +4091,41 @@ impl App {
                 self.typing_sent = None;
             }
         }
+        // the @mention list, above the text field
+        if !picks.is_empty() {
+            let rh = 46.0;
+            let size = vec2(field.width().min(360.0), rh * picks.len() as f32 + 8.0);
+            let t = appear(ui.ctx(), Id::new("mention-appear"), 0.14);
+            let at = pos2(field.left(), field.top() - size.y - 8.0 + 8.0 * (1.0 - t));
+            egui::Area::new(Id::new("mention-list")).current_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+                ui.multiply_opacity(t);
+                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                ui.painter().rect_filled(r.translate(vec2(0.0, 2.0)), 10.0, Color32::from_black_alpha(if pal.dark { 90 } else { 35 }));
+                ui.painter().rect_filled(r, 10.0, if pal.dark { theme::hex(0x233138) } else { Color32::WHITE });
+                for (i, (name, jid)) in picks.iter().enumerate() {
+                    let rr = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0 + i as f32 * rh), vec2(r.width() - 8.0, rh));
+                    let resp = ui.interact(rr, Id::new(("mention", i)), Sense::click());
+                    if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                        self.mention_sel = i;
+                    }
+                    if i == self.mention_sel {
+                        ui.painter().rect_filled(rr, 8.0, pal.selected);
+                    }
+                    let av = Rect::from_center_size(pos2(rr.left() + 24.0, rr.center().y), vec2(32.0, 32.0));
+                    self.draw_avatar(ui, av, jid, name);
+                    let p = ui.painter();
+                    let w = rr.right() - av.right() - 20.0;
+                    put(p, bidi::galley(p, name, font(14.5), pal.text, w, 1), av.right() + 12.0, rr.top() + 6.0, pal.text);
+                    p.text(pos2(av.right() + 12.0, rr.top() + 33.0), Align2::LEFT_CENTER, crate::store::pretty_number(jid), font(12.0), pal.dim);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        pick = Some(i);
+                    }
+                }
+            });
+        }
+        if let Some(i) = pick {
+            self.apply_mention(ui.ctx(), chat, &picks[i]);
+        }
         // send button
         let sb = Rect::from_center_size(pos2(row.right() - 32.0, row.bottom() - 31.0), vec2(42.0, 42.0));
         let sr = ui.interact(sb, Id::new("send-btn"), Sense::click());
@@ -4009,9 +4155,11 @@ impl App {
         // emoji picker
         if self.emoji_open {
             let w = 380.0f32.min(r.width() - 20.0);
-            let pr = Rect::from_min_size(pos2(r.left() + 10.0, r.top() - 330.0), vec2(w, 320.0));
+            let t = appear(ui.ctx(), Id::new("emoji-appear"), 0.16);
+            let pr = Rect::from_min_size(pos2(r.left() + 10.0, r.top() - 330.0 + 12.0 * (1.0 - t)), vec2(w, 320.0));
             let mut close = false;
-            egui::Area::new(Id::new("emoji-picker")).fixed_pos(pr.min).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            egui::Area::new(Id::new("emoji-picker")).current_pos(pr.min).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+                ui.multiply_opacity(t);
                 egui::Frame::popup(ui.style()).fill(if pal.dark { theme::hex(0x233138) } else { Color32::WHITE }).show(ui, |ui| {
                     ui.set_width(w - 16.0);
                     ui.horizontal(|ui| {
@@ -4164,14 +4312,17 @@ impl App {
         let pal = self.pal;
         let screen = ctx.content_rect();
         let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        // fades in, rising a little
+        let t = appear(ctx, Id::new((id, "appear")), 0.18);
         egui::Area::new(Id::new((id, "bg"))).fixed_pos(pos2(0.0, 0.0)).order(egui::Order::Foreground).show(ctx, |ui| {
             if ui.interact(screen, Id::new((id, "block")), Sense::click()).clicked() {
                 close = true;
             }
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((150.0 * t) as u8));
         });
         let card = if pal.dark { theme::hex(0x233138) } else { Color32::WHITE };
-        egui::Area::new(Id::new((id, "card"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::Area::new(Id::new((id, "card"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 14.0 * (1.0 - t))).show(ctx, |ui| {
+            ui.multiply_opacity(t);
             egui::Frame::popup(ui.style()).fill(card).inner_margin(18.0).corner_radius(12.0).show(ui, |ui| {
                 ui.set_width(width.min(screen.width() - 80.0));
                 ui.set_max_height(screen.height() - 120.0);
@@ -4245,6 +4396,32 @@ impl App {
                 }
                 if !close {
                     self.dialog = Some(Dialog::Poll { chat, question, options, multi });
+                }
+            }
+            Dialog::Delete { chat, id, everyone } => {
+                let (mut all, mut me, mut no) = (false, false, false);
+                let close = self.modal(ctx, "delete", 360.0, |ui| {
+                    ui.label(egui::RichText::new("Delete message?").font(bold(16.0)).color(pal.text));
+                    ui.add_space(18.0);
+                    let btn = |ui: &mut Ui, t: &str| {
+                        ui.add(egui::Button::new(egui::RichText::new(t).font(bold(14.0)).color(pal.accent)).stroke(Stroke::new(1.0, pal.line)).min_size(vec2(170.0, 34.0)).corner_radius(17.0)).clicked()
+                    };
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                        if everyone {
+                            all = btn(ui, "Delete for everyone");
+                            ui.add_space(6.0);
+                        }
+                        me = btn(ui, "Delete for me");
+                        ui.add_space(6.0);
+                        no = cancel_btn(ui);
+                    });
+                });
+                if all {
+                    self.run(ctx, Action::Delete(chat, id));
+                } else if me {
+                    self.run(ctx, Action::DeleteForMe(chat, id));
+                } else if !(close || no) {
+                    self.dialog = Some(Dialog::Delete { chat, id, everyone });
                 }
             }
             Dialog::Confirm { text, button, chat, act } => {
@@ -4423,7 +4600,9 @@ impl App {
     fn viewer_ui(&mut self, ctx: &egui::Context) {
         let Some(v) = &self.viewer else { return };
         let mut close = false;
+        let t = appear(ctx, Id::new("viewer-appear"), 0.18);
         egui::Area::new(Id::new("viewer")).fixed_pos(pos2(0.0, 0.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+            ui.multiply_opacity(t);
             let screen = ctx.content_rect();
             let bg = ui.interact(screen, Id::new("viewer-bg"), Sense::click());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(235));
@@ -4538,6 +4717,117 @@ fn info_row(ui: &mut Ui, pal: Pal, ic: &str, text: &str, col: Color32) -> egui::
     ui.painter().text(pos2(r.left() + 36.0, r.center().y), Align2::CENTER_CENTER, ic, font(17.0), ic_col);
     ui.painter().text(pos2(r.left() + 68.0, r.center().y), Align2::LEFT_CENTER, text, font(15.0), col);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+impl App {
+    /// People to @mention while typing "@…" in a group: (name, JID), best matches first.
+    fn mention_candidates(&mut self, chat: &str) -> Vec<(String, String)> {
+        if !chat.ends_with("@g.us") || self.editing.is_some() {
+            return vec![];
+        }
+        let Some(draft) = self.drafts.get(chat) else { return vec![] };
+        if draft.ends_with(char::is_whitespace) {
+            return vec![];
+        }
+        let tail = draft.rsplit(char::is_whitespace).next().unwrap_or("");
+        let Some(q) = tail.strip_prefix('@').filter(|q| !q.contains('@')) else { return vec![] };
+        let q = q.to_lowercase();
+        let members: Vec<String> = match self.infos.get(chat) {
+            Some(i) if !i.members.is_empty() => i.members.iter().map(|(j, _)| j.clone()).collect(),
+            _ => {
+                if self.mention_asked.insert(chat.to_string()) {
+                    self.load_info(chat);
+                }
+                let mut seen: Vec<String> = vec![];
+                for m in self.store.chats.get(chat).map(|c| c.messages.as_slice()).unwrap_or_default() {
+                    if !m.sender.is_empty() && !seen.contains(&m.sender) {
+                        seen.push(m.sender.clone());
+                    }
+                }
+                seen
+            }
+        };
+        let mut out: Vec<(String, String)> = members
+            .into_iter()
+            .filter(|j| !self.store.is_me(&self.store.canon(j)))
+            .map(|j| (self.store.person_name(&j).trim_start_matches("~ ").to_string(), j))
+            .filter(|(n, j)| q.is_empty() || n.to_lowercase().contains(&q) || j.split('@').next().unwrap_or("").contains(&q))
+            .collect();
+        out.sort_by_key(|(n, _)| (!n.to_lowercase().starts_with(&q), n.to_lowercase()));
+        out.dedup_by(|a, b| a.1 == b.1);
+        out.truncate(6);
+        out
+    }
+
+    /// Puts "@Name " in place of the "@…" being typed, and remembers who it is.
+    fn apply_mention(&mut self, ctx: &egui::Context, chat: &str, (name, jid): &(String, String)) {
+        let Some(draft) = self.drafts.get_mut(chat) else { return };
+        let Some(at) = draft.rfind('@') else { return };
+        draft.truncate(at);
+        let shown = format!("@{name}");
+        draft.push_str(&shown);
+        draft.push(' ');
+        let end = draft.chars().count();
+        self.draft_mentions.entry(chat.to_string()).or_default().push((shown, jid.clone()));
+        let id = Id::new(("bidi_edit", "composer"));
+        let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end))));
+        st.store(ctx, id);
+        self.mention_sel = 0;
+        self.focus_composer = true;
+    }
+
+    /// The draft's picked "@Name"s become "@number", with the JIDs to send along.
+    fn resolve_mentions(&mut self, chat: &str, mut text: String) -> (String, Vec<String>) {
+        let mut jids = vec![];
+        for (shown, jid) in self.draft_mentions.remove(chat).unwrap_or_default() {
+            if text.contains(&shown) {
+                let user = jid.split(['@', ':']).next().unwrap_or("").to_string();
+                text = text.replace(&shown, &format!("@{user}"));
+                if !jids.contains(&jid) {
+                    jids.push(jid);
+                }
+            }
+        }
+        (text, jids)
+    }
+
+    /// "@digits" in a message: the person it names, as (name, JID), if we know them.
+    fn mention(&self, digits: &str, mentioned: &[String]) -> Option<(String, String)> {
+        let user = |j: &str| j.split(['@', ':']).next().unwrap_or("").to_string();
+        let jid = mentioned
+            .iter()
+            .find(|j| user(j) == digits)
+            .cloned()
+            .or_else(|| [format!("{digits}@s.whatsapp.net"), format!("{digits}@lid")].into_iter().find(|j| self.store.contacts.contains_key(j) || self.store.lid_pn.contains_key(j) || self.store.is_me(j)))?;
+        let name = if self.store.is_me(&self.store.canon(&jid)) && !self.store.my_name.is_empty() { self.store.my_name.clone() } else { self.store.person_name(&jid) };
+        Some((name.trim_start_matches("~ ").to_string(), jid))
+    }
+}
+
+/// Ease-out: quick to start, gentle to land.
+fn ease(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// 0 → 1 over `secs` from when `id` is shown (again: it wasn't drawn the pass before),
+/// eased. Keeps repainting until done.
+fn appear(ctx: &egui::Context, id: Id, secs: f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let start = ctx.data_mut(|d| {
+        let e = d.get_temp_mut_or_insert_with(id, || (now, pass));
+        if e.1 + 1 < pass {
+            *e = (now, pass);
+        }
+        e.1 = pass;
+        e.0
+    });
+    let t = ((now - start) as f32 / secs).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    ease(t)
 }
 
 fn first_url(text: &str) -> Option<String> {

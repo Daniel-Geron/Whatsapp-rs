@@ -97,6 +97,9 @@ pub fn store() -> Store {
     doc.media = Some(Media { file_name: "Recipe - Grandma's cake.pdf".into(), size: 245_000, ..Default::default() });
     c.upsert(doc);
     c.upsert(mk(false, "972503333333@s.whatsapp.net", 1400, "Here is the recipe, in case anyone wants to bake it"));
+    let mut f = mk(false, "972504444444@s.whatsapp.net", 1300, "@972502222222 the oven needs *180°C*, _not_ 200 ~like last time~ 😅 and use the `fan` setting");
+    f.mentions = vec!["972502222222@s.whatsapp.net".into()];
+    c.upsert(f);
     let mut poll = mk(false, "972502222222@s.whatsapp.net", 1200, "Friday dessert?
 ○ Grandma's cake
 ○ Ice cream
