@@ -123,6 +123,21 @@ pub struct Msg {
     pub media: Option<Media>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll: Option<Poll>,
+    /// The preview card of a link in the text (made by the sender's app).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkPreview>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LinkPreview {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Small JPEG of the page's picture.
+    #[serde(default, with = "b64", skip_serializing_if = "Vec::is_empty")]
+    pub thumb: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]

@@ -3,7 +3,8 @@
 use crate::bidi;
 use crate::media;
 use crate::net::{ChatAct, ChatInfo, Conn, Item, Meta, Net};
-use crate::store::{Kind, Msg, Quote, Status, Store};
+use crate::links;
+use crate::store::{Kind, LinkPreview, Msg, Quote, Status, Store};
 use crate::theme::{self, Pal, bold, font, icon};
 use chrono::{Datelike, Local, TimeZone};
 use egui::{
@@ -172,6 +173,13 @@ pub struct App {
     /// Sections of the sticker picker, built when it opens.
     sticker_list: Option<Vec<(&'static str, Vec<StickerRef>)>>,
     sticker_fetching: HashSet<String>,
+    /// Link previews for the draft: fetched pages (None: the page has nothing to show).
+    link_fetched: Arc<std::sync::Mutex<HashMap<String, Option<LinkPreview>>>>,
+    /// The link being typed and since when (fetched once it stays the same for a moment).
+    link_typing: Option<(String, Instant)>,
+    link_requested: HashSet<String>,
+    /// Previews closed with ✕: the message goes without one.
+    link_dismissed: HashSet<String>,
     /// Stickers the phone uploaded again this run (hash -> fresh encoded message).
     sticker_fresh: HashMap<String, Vec<u8>>,
     /// Sticker hash → the messages it appears in (time, chat, index), rebuilt every 30 s.
@@ -477,6 +485,10 @@ impl App {
             sticker_tab: std::env::args().any(|a| a == "--stickers"),
             sticker_list: None,
             sticker_fetching: HashSet::new(),
+            link_fetched: Default::default(),
+            link_typing: None,
+            link_requested: HashSet::new(),
+            link_dismissed: HashSet::new(),
             sticker_fresh: HashMap::new(),
             sticker_index: None,
             pal: theme::pal(true),
@@ -1184,11 +1196,13 @@ impl App {
             let sender = if m.from_me { self.store.me.clone() } else { m.sender.clone() };
             Some((Quote { id: m.id.clone(), sender, text: m.preview() }, m.from_me))
         });
+        let link = self.draft_link(&text).and_then(|(_, l)| l);
         let msg = Msg {
             id: id.clone(),
             from_me: true,
             ts: now(),
             text: text.clone(),
+            link: link.clone(),
             quote: quote.as_ref().map(|q| q.0.clone()),
             status: if self.demo { Status::Read } else { Status::Pending },
             ..Default::default()
@@ -1199,10 +1213,60 @@ impl App {
         self.drafts.remove(&chat);
         self.stick_bottom = true;
         if let Some(conn) = &self.conn {
-            conn.send_text(chat.clone(), id, text, quote, self.store.chats.get(&chat).map_or(0, |c| c.ephemeral));
+            conn.send_text(chat.clone(), id, text, quote, link, self.store.chats.get(&chat).map_or(0, |c| c.ephemeral));
             conn.typing(chat, false);
         }
         self.typing_sent = None;
+    }
+
+    /// The first link in a draft and its preview (None while it loads); nothing when the
+    /// preview was closed or the page has none.
+    fn draft_link(&self, text: &str) -> Option<(String, Option<LinkPreview>)> {
+        let url = links::first(text)?;
+        if self.link_dismissed.contains(&url) {
+            return None;
+        }
+        match self.link_fetched.lock().ok()?.get(&url) {
+            Some(None) => None,
+            Some(Some(l)) => Some((url, Some(l.clone()))),
+            None => Some((url, None)),
+        }
+    }
+
+    /// Fetches the preview of the link being typed, once it has stopped changing.
+    fn fetch_draft_link(&mut self, ctx: &egui::Context, chat: &str) {
+        if self.editing.is_some() {
+            return;
+        }
+        let Some(url) = self.drafts.get(chat).and_then(|d| links::first(d)) else {
+            self.link_typing = None;
+            return;
+        };
+        if self.link_requested.contains(&url) || self.link_dismissed.contains(&url) {
+            return;
+        }
+        match &self.link_typing {
+            Some((u, since)) if *u == url => {
+                if since.elapsed() >= Duration::from_millis(700) {
+                    self.link_requested.insert(url.clone());
+                    let cache = self.link_fetched.clone();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let r = links::fetch(&url);
+                        if let Ok(mut c) = cache.lock() {
+                            c.insert(url, r);
+                        }
+                        ctx.request_repaint();
+                    });
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(750) - since.elapsed());
+                }
+            }
+            _ => {
+                self.link_typing = Some((url, Instant::now()));
+                ctx.request_repaint_after(Duration::from_millis(750));
+            }
+        }
     }
 
     fn send_files(&mut self, chat: String, files: Vec<PathBuf>) {
@@ -2455,7 +2519,9 @@ impl App {
         }
 
         // composer (bottom up)
-        let extra = if self.reply_to.is_some() || self.editing.is_some() { 64.0 } else { 0.0 };
+        self.fetch_draft_link(ui.ctx(), &id);
+        let link_bar = self.editing.is_none() && self.drafts.get(&id).and_then(|d| self.draft_link(d)).is_some();
+        let extra = if self.reply_to.is_some() || self.editing.is_some() { 64.0 } else { 0.0 } + if link_bar { 64.0 } else { 0.0 };
         // the composer's laid-out rows (wrapped lines too) from the last frame
         let draft_lines = if self.drafts.get(&id).is_some_and(|d| !d.is_empty()) { self.composer_rows.clamp(1, 6) } else { 1 };
         let comp_h = 62.0 + (draft_lines as f32 - 1.0) * 20.0;
@@ -3062,7 +3128,32 @@ impl App {
         } else {
             font(14.5)
         };
-        let body_g = (!body_text.is_empty()).then(|| bidi::galley(&p, &body_text, body_font.clone(), if revoked { pal.dim } else { text_col }, inner_max, usize::MAX));
+        let link_col = if pal.dark { theme::hex(0x53bdeb) } else { theme::hex(0x027eb5) };
+        let (body_g, body_links) = if body_text.is_empty() {
+            (None, vec![])
+        } else if revoked || poll.is_some() {
+            (Some(bidi::galley(&p, &body_text, body_font.clone(), if revoked { pal.dim } else { text_col }, inner_max, usize::MAX)), vec![])
+        } else {
+            let (g, l) = bidi::galley_links(&p, &body_text, body_font.clone(), text_col, link_col, inner_max, usize::MAX);
+            (Some(g), l)
+        };
+        // the link's preview card
+        let link_card = m.link.clone().filter(|_| !revoked && m.media.is_none() && poll.is_none()).map(|lp| {
+            let tex = (!lp.thumb.is_empty()).then(|| self.thumb(&format!("{chat}/{}/link", m.id), &lp.thumb)).flatten();
+            let w = inner_max.min(340.0);
+            let big = tex.as_ref().is_some_and(|t| t.size()[0] >= 200 && t.size()[0] as f32 >= t.size()[1] as f32 * 1.25);
+            let text_w = if big || tex.is_none() { w - 20.0 } else { w - 76.0 - 20.0 };
+            let title = (!lp.title.is_empty()).then(|| bidi::galley(&p, &lp.title, bold(14.0), text_col, text_w, 2));
+            let desc = (!lp.description.is_empty()).then(|| bidi::galley(&p, &lp.description.replace('\n', " "), font(13.0), pal.dim, text_w, 2));
+            let host = bidi::galley(&p, &links::domain(&lp.url), font(12.0), pal.dim, text_w, 1);
+            let text_h = title.as_ref().map_or(0.0, |g| g.size().y + 2.0) + desc.as_ref().map_or(0.0, |g| g.size().y + 2.0) + host.size().y;
+            let img_h = match (&tex, big) {
+                (Some(t), true) => (w * t.size()[1] as f32 / t.size()[0] as f32).min(220.0),
+                _ => 0.0,
+            };
+            let h = if big { img_h + text_h + 16.0 } else { (text_h + 16.0).max(if tex.is_some() { 76.0 } else { 0.0 }) };
+            LinkCard { url: lp.url, tex, big, title, desc, host, img_h, w, h }
+        });
 
         // media block size
         let media = if revoked { None } else { m.media.clone() };
@@ -3121,6 +3212,10 @@ impl App {
         if media.is_some() {
             content_w = content_w.max(media_size.x);
             h += media_size.y + if body_g.is_some() { 4.0 } else { 0.0 };
+        }
+        if let Some(c) = &link_card {
+            content_w = content_w.max(c.w);
+            h += c.h + 4.0;
         }
         let mut meta_inline = false;
         if let Some(g) = &body_g {
@@ -3212,6 +3307,37 @@ impl App {
             }
             y += qh + 4.0;
         }
+        if let Some(c) = link_card {
+            let cr = Rect::from_min_size(pos2(left, y), vec2(cw, c.h));
+            let p = ui.painter();
+            p.rect_filled(cr, 6.0, pal.quote_bg);
+            let mut tx = cr.left() + 10.0;
+            let mut ty = cr.top() + 8.0;
+            if let Some(t) = &c.tex {
+                if c.big {
+                    p.image(t.id(), Rect::from_min_size(cr.min, vec2(cw, c.img_h)), crop_uv(t, cw / c.img_h), Color32::WHITE);
+                    ty += c.img_h;
+                } else {
+                    p.image(t.id(), Rect::from_min_size(cr.min, vec2(76.0, 76.0)), square_uv(t), Color32::WHITE);
+                    tx += 76.0;
+                }
+            }
+            let right = cr.right() - 10.0;
+            for (g, col) in [(c.title, text_col), (c.desc, pal.dim)] {
+                if let Some(g) = g {
+                    let gh = g.size().y;
+                    p.galley(pos2(bidi::draw_x(&g, tx, right), ty), g, col);
+                    ty += gh + 2.0;
+                }
+            }
+            p.galley(pos2(tx, ty), c.host, pal.dim);
+            let cresp = ui.interact(cr, Id::new(("link", chat, &m.id)), Sense::click());
+            if cresp.clicked() {
+                let _ = open::that_detached(&c.url);
+            }
+            cresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&c.url);
+            y += c.h + 4.0;
+        }
         if let Some(md) = &media {
             let mr = Rect::from_min_size(pos2(left, y), media_size);
             if is_visual {
@@ -3285,11 +3411,14 @@ impl App {
         if let Some(g) = body_g {
             let gx = bidi::draw_x(&g, left, left + cw);
             let gh = g.size().y;
-            let has_url = !revoked && body_text.contains("http");
-            p.galley(pos2(gx, y), g, text_col);
-            if has_url {
-                // whole-bubble link: first URL opens on ctrl+click / via menu
-                let _ = has_url;
+            let at = pos2(gx, y);
+            let hit = resp.hover_pos().and_then(|hp| bidi::link_at(&g, &body_links, hp - at)).map(str::to_string);
+            p.galley(at, g, text_col);
+            if let Some(url) = hit {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if resp.clicked() && !ui.input(|i| i.modifiers.ctrl) {
+                    let _ = open::that_detached(url);
+                }
             }
             y += gh;
         }
@@ -3577,6 +3706,38 @@ impl App {
         let pal = self.pal;
         ui.painter().rect_filled(r, 0.0, pal.header);
         let mut top = r.top();
+        // link preview of the draft
+        if let Some((url, lp)) = self.editing.is_none().then(|| self.drafts.get(chat).and_then(|d| self.draft_link(d))).flatten() {
+            let br = Rect::from_min_size(pos2(r.left() + 16.0, top + 8.0), vec2(r.width() - 70.0, 52.0));
+            ui.painter().rect_filled(br, 8.0, if pal.dark { theme::hex(0x1d282f) } else { theme::hex(0xe9edef) });
+            let mut tx = br.left() + 14.0;
+            match &lp {
+                Some(l) => {
+                    if let Some(t) = (!l.thumb.is_empty()).then(|| self.thumb(&format!("draft-link/{url}"), &l.thumb)).flatten() {
+                        let ir = Rect::from_min_size(br.min, vec2(52.0, 52.0));
+                        ui.painter().image(t.id(), ir, square_uv(&t), Color32::WHITE);
+                        tx = ir.right() + 12.0;
+                    }
+                    let w = br.right() - tx - 8.0;
+                    let title = if l.title.is_empty() { links::domain(&l.url) } else { l.title.clone() };
+                    let g = bidi::galley(ui.painter(), &title, bold(13.0), pal.text, w, 1);
+                    put(ui.painter(), g, tx, br.top() + 8.0, pal.text);
+                    let sub = if l.description.is_empty() { links::domain(&l.url) } else { l.description.replace('\n', " ") };
+                    let g = bidi::galley(ui.painter(), &sub, font(12.5), pal.dim, w, 1);
+                    put(ui.painter(), g, tx, br.top() + 28.0, pal.dim);
+                }
+                None => {
+                    ui.painter().text(pos2(tx, br.center().y), Align2::LEFT_CENTER, format!("Loading preview of {}…", links::domain(&url)), font(13.0), pal.dim);
+                }
+            }
+            let xr = Rect::from_center_size(pos2(r.right() - 30.0, br.center().y), vec2(30.0, 30.0));
+            let x = ui.interact(xr, Id::new("link-x"), Sense::click());
+            ui.painter().text(xr.center(), Align2::CENTER_CENTER, icon::CLOSE, font(13.0), pal.dim);
+            if x.on_hover_text("Send without a preview").clicked() {
+                self.link_dismissed.insert(url);
+            }
+            top += 64.0;
+        }
         // reply / edit bar
         let bar = if let Some((c, mid)) = self.reply_to.clone().filter(|(c, _)| c == chat) {
             self.store.chats.get(&c).and_then(|ch| ch.find(&mid).map(|i| ch.messages[i].clone())).map(|m| {
@@ -4269,12 +4430,33 @@ fn info_row(ui: &mut Ui, pal: Pal, ic: &str, text: &str, col: Color32) -> egui::
 }
 
 fn first_url(text: &str) -> Option<String> {
-    text.split_whitespace()
-        .find(|w| w.starts_with("http://") || w.starts_with("https://") || w.starts_with("www."))
-        .map(|w| {
-            let w = w.trim_end_matches(['.', ',', ')', '!', '?']);
-            if w.starts_with("www.") { format!("https://{w}") } else { w.to_string() }
-        })
+    links::first(text)
+}
+
+/// A link's preview card in a message, measured.
+struct LinkCard {
+    url: String,
+    tex: Option<TextureHandle>,
+    /// A wide picture across the top, rather than a square one at the side.
+    big: bool,
+    title: Option<Arc<egui::Galley>>,
+    desc: Option<Arc<egui::Galley>>,
+    host: Arc<egui::Galley>,
+    img_h: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Texture coordinates of the middle square of a picture.
+fn square_uv(t: &TextureHandle) -> Rect {
+    crop_uv(t, 1.0)
+}
+
+/// Texture coordinates of the middle of a picture cut to the aspect ratio `w / h`.
+fn crop_uv(t: &TextureHandle, aspect: f32) -> Rect {
+    let [w, h] = t.size().map(|v| v.max(1) as f32);
+    let (cw, ch) = if w / h > aspect { (h * aspect / w, 1.0) } else { (1.0, w / aspect / h) };
+    Rect::from_center_size(pos2(0.5, 0.5), vec2(cw, ch))
 }
 
 /// Short messages made only of emoji are shown large, like WhatsApp does.

@@ -7,6 +7,7 @@ mod backend;
 mod bidi;
 mod demo;
 mod icon;
+mod links;
 mod media;
 mod net;
 mod raster;

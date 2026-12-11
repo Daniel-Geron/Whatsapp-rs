@@ -140,6 +140,23 @@ pub fn store() -> Store {
     let mut m = mk(true, "", 3 * day - 300, "Yes, left a few comments. Looks good overall");
     m.status = Status::Delivered;
     c.upsert(m);
+    let mut l = mk(false, alex, 2 * day, "This talk explains the borrow checker really well https://www.youtube.com/watch?v=rust-talk");
+    l.link = Some(crate::store::LinkPreview {
+        url: "https://www.youtube.com/watch?v=rust-talk".into(),
+        title: "Understanding the borrow checker (conference talk)".into(),
+        description: "A friendly walk through lifetimes, moves and borrows, with live examples.".into(),
+        thumb: gradient_jpeg(320, 180, [222, 165, 132], [90, 60, 140]),
+    });
+    c.upsert(l);
+    let mut l = mk(true, "", 2 * day - 400, "Nice! Also the docs: https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html");
+    l.link = Some(crate::store::LinkPreview {
+        url: "https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html".into(),
+        title: "Understanding Ownership - The Rust Programming Language".into(),
+        description: String::new(),
+        thumb: gradient_jpeg(96, 96, [255, 200, 90], [200, 80, 40]),
+    });
+    c.upsert(l);
+    c.upsert(mk(false, alex, 2 * day - 500, "Bookmarked. The repo is at github.com/example/demo too, or www.example.com"));
     s.chats.insert(alex.into(), c);
 
     let mom = "972503333333@s.whatsapp.net";

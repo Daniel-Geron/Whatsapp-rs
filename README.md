@@ -41,7 +41,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 ## Features
 
 **Chatting**
-- **Conversations:** bubbles with the time and ✓ / ✓✓ / blue ✓✓ ticks, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, color emoji (also inside Hebrew/Arabic text), links (Ctrl+click or right-click → Open link).
+- **Conversations:** bubbles with the time and ✓ / ✓✓ / blue ✓✓ ticks, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, color emoji (also inside Hebrew/Arabic text), clickable links with preview cards (title, description and picture), and a preview of a link you're typing that goes out with the message, like on the phone.
 - **Send:** text (Enter sends, Shift+Enter adds a line), emoji picker, **reply** (double-click a message or right-click → Reply), **react**, **edit** (your messages, 15 minutes), **delete for everyone**, and **photos and files**: the **+** button, **Ctrl+V** (a copied image or screenshot, or files copied in Explorer) or **drag and drop** onto the window. A preview opens first, where you can add a caption; Enter sends. Photos go as photos, anything else as a document.
 - **Voice messages:** play them in the chat with a waveform you can click to jump, and 1× / 1.5× / 2× speed. With the message box empty, the send button becomes a microphone: click it to **record** one, then send (Enter) or throw it away (Esc).
 - **Polls:** see the options, live vote counts and who voted (hover an option), and click to vote. **+** → *Poll* creates one, with one or several answers allowed.
@@ -131,6 +131,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `src/net.rs` | the connection: runs the protocol library, turns its events into plain values for the UI, runs sends, downloads, receipts |
 | `src/store.rs` | local chats, contacts and messages, saved as JSON |
 | `src/app.rs` | the window: QR screen, chat list, conversation, composer, photo viewer |
+| `src/links.rs` | finding links in text, fetching link previews |
 | `src/media.rs` | image decoding, thumbnails, download paths |
 | `src/audio.rs` | voice messages: microphone recording, Opus encoding and decoding, playback |
 | `src/sounds.rs` | the built-in notification sounds, synthesized in code |

@@ -217,6 +217,61 @@ pub fn galley(p: &Painter, text: &str, font: FontId, color: Color32, width: f32,
     p.layout_job(job(p, text, TextFormat::simple(font, color), width, max_rows))
 }
 
+/// Like [`galley`], with links colored `link` and underlined. Also returns every link as
+/// (character range in the galley's text, URL), for [`link_at`].
+pub fn galley_links(p: &Painter, text: &str, font: FontId, color: Color32, link: Color32, width: f32, max_rows: usize) -> (Arc<Galley>, Vec<(std::ops::Range<usize>, String)>) {
+    let mut job = job(p, text, TextFormat::simple(font, color), width, max_rows);
+    // found in the laid-out text itself: a link is one left-to-right word, so it stays whole
+    let found = crate::links::find(&job.text);
+    if found.is_empty() {
+        return (p.layout_job(job), vec![]);
+    }
+    let mut sections = vec![];
+    for sec in std::mem::take(&mut job.sections) {
+        let (a, b) = (sec.byte_range.start.0, sec.byte_range.end.0);
+        let mut cuts = vec![a, b];
+        for (r, _) in &found {
+            cuts.extend([r.start, r.end].into_iter().filter(|&c| c > a && c < b));
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        for (i, w) in cuts.windows(2).enumerate() {
+            let mut piece = sec.clone();
+            piece.byte_range = ByteIndex(w[0])..ByteIndex(w[1]);
+            if i > 0 {
+                piece.leading_space = 0.0;
+            }
+            if found.iter().any(|(r, _)| r.start <= w[0] && w[1] <= r.end) {
+                piece.format.color = link;
+                piece.format.underline = egui::Stroke::new(1.0, link);
+            }
+            sections.push(piece);
+        }
+    }
+    job.sections = sections;
+    let chars = |b: usize| job.text[..b].chars().count();
+    let links = found.into_iter().map(|(r, u)| (chars(r.start)..chars(r.end), u)).collect();
+    (p.layout_job(job), links)
+}
+
+/// The link under `pos` (relative to where the galley is drawn), if any.
+pub fn link_at<'a>(g: &Galley, links: &'a [(std::ops::Range<usize>, String)], pos: egui::Vec2) -> Option<&'a str> {
+    if links.is_empty() {
+        return None;
+    }
+    for row in &g.rows {
+        for gl in &row.row.glyphs {
+            let r = gl.logical_rect().translate(row.pos.to_vec2());
+            if r.contains(pos.to_pos2()) {
+                // the cursor just left of this glyph is its character's index
+                let c = g.cursor_from_pos(egui::vec2(r.left() + r.width() * 0.25, r.center().y)).index.0;
+                return links.iter().find(|(lr, _)| lr.contains(&c)).map(|(_, u)| u.as_str());
+            }
+        }
+    }
+    None
+}
+
 /// X coordinate to pass to `Painter::galley` so the text sits inside [left, right].
 pub fn draw_x(g: &Galley, left: f32, right: f32) -> f32 {
     if g.job.halign == Align::RIGHT { right } else { left }

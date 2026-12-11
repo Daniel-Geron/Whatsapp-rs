@@ -205,7 +205,7 @@ impl Conn {
         self.client().map(|c| c.generate_message_id().to_string())
     }
 
-    pub fn send_text(&self, chat: String, id: String, text: String, quote: Option<(Quote, bool)>, ephemeral: u32) {
+    pub fn send_text(&self, chat: String, id: String, text: String, quote: Option<(Quote, bool)>, link: Option<crate::store::LinkPreview>, ephemeral: u32) {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
         let wake = self.wake.clone();
@@ -223,6 +223,10 @@ impl Conn {
                     wa::Message::text_with_context(text, ctx)
                 }
                 None => wa::Message::text(text),
+            };
+            let msg = match link {
+                Some(l) => with_link_preview(msg, &l),
+                None => msg,
             };
             let error = send_with_id(&client, &chat, id.clone(), msg, ephemeral).await.err();
             let _ = tx.send(Net::Sent { chat, id, error });
@@ -1365,6 +1369,29 @@ async fn fetch_one(client: &Arc<Client>, src: &StickerSource) -> Result<Vec<u8>,
     }
 }
 
+/// Turns a text message into one carrying a link preview card (an extended text message).
+fn with_link_preview(mut msg: wa::Message, l: &crate::store::LinkPreview) -> wa::Message {
+    let mut e = msg.extended_text_message.take().unwrap_or_default();
+    if e.text.is_none() {
+        e.text = msg.conversation.take();
+    }
+    msg.conversation = None;
+    let text = e.text.clone().unwrap_or_default();
+    // matchedText is the link as written in the text
+    let matched = crate::links::find(&text).into_iter().find(|(_, u)| *u == l.url).map(|(r, _)| text[r].to_string()).unwrap_or_else(|| l.url.clone());
+    e.matched_text = Some(matched);
+    e.title = Some(l.title.clone());
+    if !l.description.is_empty() {
+        e.description = Some(l.description.clone());
+    }
+    if !l.thumb.is_empty() {
+        e.jpeg_thumbnail = Some(l.thumb.clone());
+    }
+    e.preview_type = Some(wa::message::extended_text_message::PreviewType::NONE);
+    msg.extended_text_message = MessageField::some(e);
+    msg
+}
+
 /// Fresh copies of stickers in our phone's answer to `request_sticker_reupload`.
 fn reuploaded_stickers(msg: &wa::Message, emit: &impl Fn(Net)) {
     let Some(r) = msg.protocol_message.as_option().and_then(|p| p.peer_data_operation_request_response_message.as_option()) else { return };
@@ -1461,6 +1488,13 @@ pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, pus
     } else if let Some(t) = m.extended_text_message.as_option() {
         out.text = t.text.clone().unwrap_or_default();
         ctx = t.context_info.as_option();
+        let title = t.title.clone().unwrap_or_default();
+        let thumb = t.jpeg_thumbnail.clone().unwrap_or_default();
+        let url = t.matched_text.clone().unwrap_or_default();
+        if !url.is_empty() && (!title.is_empty() || !thumb.is_empty()) {
+            let url = if url.starts_with("http") { url } else { format!("https://{url}") };
+            out.link = Some(crate::store::LinkPreview { url, title, description: t.description.clone().unwrap_or_default(), thumb });
+        }
     } else if let Some(i) = m.image_message.as_option() {
         out.kind = Kind::Image;
         out.text = i.caption.clone().unwrap_or_default();
