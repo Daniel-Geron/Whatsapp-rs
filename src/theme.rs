@@ -199,7 +199,10 @@ pub fn font_definitions() -> FontDefinitions {
     // `code` and ```blocks``` in messages
     let mut mono = vec![];
     if let Some(b) = read_first(&["consola.ttf", "cour.ttf"]) {
-        fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(b)));
+        // Consolas sits higher than Segoe UI on a shared line: lower it onto the same
+        // baseline (measured by bidi::tests::mono_baseline, which prints the offset)
+        let tweak = egui::epaint::text::FontTweak { y_offset_factor: 0.17, ..Default::default() };
+        fonts.font_data.insert("mono".into(), Arc::new(FontData::from_owned(b).tweak(tweak)));
         mono.push("mono".to_string());
     }
     mono.extend(prop.iter().cloned());

@@ -660,6 +660,27 @@ pub fn text_edit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "measures the Windows fonts"]
+    fn mono_baseline() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::font_definitions());
+        for size in [14.5f32, 29.0] {
+            let mut ys = (0.0, 0.0);
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let rich = crate::format::parse("ab `cd`", |_| None);
+                    let colors = RichColors { text: Color32::WHITE, link: Color32::WHITE, mention: Color32::WHITE };
+                    let (g, _) = galley_rich(ui.painter(), &rich, FontId::proportional(size), &colors, 500.0, 1);
+                    let gl = &g.rows[0].row.glyphs;
+                    ys = (gl[0].pos.y, gl[gl.len() - 1].pos.y);
+                });
+                out.textures_delta.clear();
+            }
+            println!("size {size}: ui baseline {} mono baseline {} -> offset factor {}", ys.0, ys.1, (ys.0 - ys.1) / size);
+        }
+    }
+
     use super::*;
 
     fn runs(line: &str, rtl: bool) -> Vec<String> {

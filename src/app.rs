@@ -1028,7 +1028,7 @@ impl App {
                     m.status = Status::Sent;
                 }
                 let notify = live && !m.from_me;
-                let preview = m.preview();
+                let preview = self.preview(&m);
                 let sender = m.sender.clone();
                 let (id, sender_for_read) = (m.id.clone(), m.sender.clone());
                 let c = self.store.chat(&chat);
@@ -2079,7 +2079,7 @@ impl App {
         if open {
             self.side_shown = self.side;
         }
-        let t = ease(ui.ctx().animate_bool_with_time(Id::new("side-anim"), open, 0.2));
+        let t = ease(ui.ctx().animate_bool_with_time(Id::new("side-anim"), open, anim_secs(0.2)));
         if t < 1.0 {
             self.chat_list(ui, actions);
         }
@@ -2564,7 +2564,7 @@ impl App {
                 p.galley(pos2(x, y2 - g.size().y / 2.0), g, c);
                 x += gw + 4.0;
             }
-            let mut prev = m.preview();
+            let mut prev = self.preview(&m);
             if is_group && !m.from_me && !m.sender.is_empty() && m.kind != Kind::System {
                 prev = format!("{}: {}", self.store.person_name(&m.sender).trim_start_matches("~ "), prev);
             }
@@ -2626,7 +2626,7 @@ impl App {
             self.store.chat(&id);
         }
         // the info panel slides in from the right
-        let t = ease(ui.ctx().animate_bool_with_time(Id::new(("info-anim", &id)), self.info_open, 0.2));
+        let t = ease(ui.ctx().animate_bool_with_time(Id::new(("info-anim", &id)), self.info_open, anim_secs(0.2)));
         let rect = if t > 0.0 && rect.width() > 560.0 {
             let w = (rect.width() * 0.42).clamp(300.0, 400.0);
             let side = Rect::from_min_size(pos2(rect.right() - w * t, rect.top()), vec2(w, rect.height()));
@@ -3947,7 +3947,7 @@ impl App {
             self.store.chats.get(&c).and_then(|ch| ch.find(&mid).map(|i| ch.messages[i].clone())).map(|m| {
                 let name = if m.from_me { "You".to_string() } else { self.store.person_name(&m.sender) };
                 let col = if m.from_me { pal.accent } else { theme::name_color(&m.sender, pal.dark) };
-                (name, m.preview(), col, false)
+                (name, self.preview(&m), col, false)
             })
         } else if let Some((c, mid)) = self.editing.clone().filter(|(c, _)| c == chat) {
             self.store.chats.get(&c).and_then(|ch| ch.find(&mid).map(|i| ch.messages[i].clone())).map(|m| ("Edit message".to_string(), m.preview(), pal.accent, true))
@@ -4792,6 +4792,15 @@ impl App {
         (text, jids)
     }
 
+    /// A message in one line, with @mentions as names.
+    fn preview(&self, m: &Msg) -> String {
+        let p = m.preview();
+        if !p.contains('@') {
+            return p;
+        }
+        crate::format::parse(&p, |d| self.mention(d, &m.mentions)).text
+    }
+
     /// "@digits" in a message: the person it names, as (name, JID), if we know them.
     fn mention(&self, digits: &str, mentioned: &[String]) -> Option<(String, String)> {
         let user = |j: &str| j.split(['@', ':']).next().unwrap_or("").to_string();
@@ -4803,6 +4812,12 @@ impl App {
         let name = if self.store.is_me(&self.store.canon(&jid)) && !self.store.my_name.is_empty() { self.store.my_name.clone() } else { self.store.person_name(&jid) };
         Some((name.trim_start_matches("~ ").to_string(), jid))
     }
+}
+
+/// Animation lengths; `WRS_ANIM_SCALE=10` slows them down to check them frame by frame.
+fn anim_secs(secs: f32) -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    secs * *SCALE.get_or_init(|| std::env::var("WRS_ANIM_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
 }
 
 /// Ease-out: quick to start, gentle to land.
@@ -4823,7 +4838,7 @@ fn appear(ctx: &egui::Context, id: Id, secs: f32) -> f32 {
         e.1 = pass;
         e.0
     });
-    let t = ((now - start) as f32 / secs).clamp(0.0, 1.0);
+    let t = ((now - start) as f32 / anim_secs(secs)).clamp(0.0, 1.0);
     if t < 1.0 {
         ctx.request_repaint();
     }
