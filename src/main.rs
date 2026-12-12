@@ -6,6 +6,7 @@ mod audio;
 mod backend;
 mod bidi;
 mod demo;
+mod docview;
 mod icon;
 mod format;
 mod links;
@@ -16,6 +17,7 @@ mod sounds;
 mod store;
 mod sys;
 mod theme;
+mod video;
 
 fn main() {
     let demo = std::env::args().any(|a| a == "--demo");

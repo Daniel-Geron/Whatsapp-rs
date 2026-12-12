@@ -252,7 +252,10 @@ pub fn galley_rich(p: &Painter, rich: &crate::format::Rich, font: FontId, colors
     let mentions: Vec<(std::ops::Range<usize>, String)> = rich.mentions.iter().filter_map(|(r, j)| locate(r).map(|r| (r, j.clone()))).collect();
     let links: Vec<(std::ops::Range<usize>, String)> = crate::links::find(&job.text).into_iter().filter(|(r, _)| !mentions.iter().any(|(m, _)| m.start < r.end && r.start < m.end)).collect();
     if styled.is_empty() && mentions.is_empty() && links.is_empty() {
-        return (p.layout_job(job), vec![]);
+        if !has_rtl(&rich.text) {
+            return (p.layout_job(job), vec![]);
+        }
+        return logical_rich(p, rich, &font, colors.text, width, max_rows, job, vec![]);
     }
     let edges: Vec<usize> = styled.iter().map(|x| &x.0).chain(mentions.iter().map(|x| &x.0)).chain(links.iter().map(|x| &x.0)).flat_map(|r| [r.start, r.end]).collect();
     let mut sections = vec![];
@@ -295,7 +298,42 @@ pub fn galley_rich(p: &Painter, rich: &crate::format::Rich, font: FontId, colors
     let chars = |b: usize| job.text[..b].chars().count();
     let mut targets: Vec<(std::ops::Range<usize>, Target)> = links.into_iter().map(|(r, u)| (chars(r.start)..chars(r.end), Target::Url(u))).collect();
     targets.extend(mentions.into_iter().map(|(r, j)| (chars(r.start)..chars(r.end), Target::Person(j))));
-    (p.layout_job(job), targets)
+    if !has_rtl(&rich.text) {
+        return (p.layout_job(job), targets);
+    }
+    logical_rich(p, rich, &font, colors.text, width, max_rows, job, targets)
+}
+
+/// Right-to-left text in a message: lays it out in visual order, then gives the galley one glyph
+/// per character in reading order (see [`logical_glyphs`]) so selecting and copying it works.
+/// The clickable parts are then in reading-order character indices.
+#[allow(clippy::too_many_arguments)]
+fn logical_rich(p: &Painter, rich: &crate::format::Rich, font: &FontId, color: Color32, width: f32, max_rows: usize, job: LayoutJob, visual_targets: Vec<(std::ops::Range<usize>, Target)>) -> (Arc<Galley>, Vec<(std::ops::Range<usize>, Target)>) {
+    let lines = wrap(p, &rich.text, font, width.max(1.0), max_rows.max(1));
+    let visual = p.layout_job(job);
+    let rtl = starts_rtl(&rich.text);
+    let rows: Vec<(String, bool, bool)> = lines.iter().enumerate().map(|(i, l)| (l.clone(), i + 1 < lines.len(), rtl)).collect();
+    // the same characters, with wrapped spaces as line breaks (no "…" from cutting it short)
+    let same_chars = lines.iter().map(|l| l.chars().count()).sum::<usize>() + lines.len().saturating_sub(1) == rich.text.chars().count();
+    if visual.rows.len() != rows.len() || !same_chars {
+        return (visual, visual_targets);
+    }
+    let runs: Vec<_> = lines.iter().map(|l| line_runs(l, rtl)).collect();
+    let measure = |s: &str| -> f32 { if s.is_empty() { 0.0 } else { p.layout_no_wrap(s.to_owned(), font.clone(), color).size().x } };
+    let mut g = logical_glyphs(&visual, &rows, &runs, &measure, 0.0);
+    let mut j = (*g.job).clone();
+    j.text = rich.text.clone();
+    j.sections = vec![LayoutSection::new(ByteIndex(0)..ByteIndex(j.text.len()), TextFormat::simple(font.clone(), color))];
+    g.job = Arc::new(j);
+    let chars = |b: usize| rich.text[..b].chars().count();
+    let mentions: Vec<(std::ops::Range<usize>, Target)> = rich.mentions.iter().map(|(r, j)| (chars(r.start)..chars(r.end), Target::Person(j.clone()))).collect();
+    let mut targets: Vec<(std::ops::Range<usize>, Target)> = crate::links::find(&rich.text)
+        .into_iter()
+        .map(|(r, u)| (chars(r.start)..chars(r.end), Target::Url(u)))
+        .filter(|(r, _)| !mentions.iter().any(|(m, _)| m.start < r.end && r.start < m.end))
+        .collect();
+    targets.extend(mentions);
+    (Arc::new(g), targets)
 }
 
 /// The first place `needle` occurs in `hay` (a space in it may have become a line break)
@@ -323,22 +361,39 @@ fn find_wrapped(hay: &str, needle: &str, used: &[std::ops::Range<usize>]) -> Opt
     None
 }
 
+/// Where each character of a galley is drawn (relative to the galley), by character index; line
+/// breaks get an empty rect. A glyph's x is where the cursor goes before its character: its left
+/// edge in left-to-right text, its right edge in right-to-left text (see [`logical_glyphs`]).
+pub fn char_rects(g: &Galley) -> Vec<egui::Rect> {
+    char_spans(g).into_iter().map(|(r, _)| r).collect()
+}
+
+/// [`char_rects`], each with whether its character runs left to right.
+fn char_spans(g: &Galley) -> Vec<(egui::Rect, bool)> {
+    let mut out = vec![];
+    for row in &g.rows {
+        let gl = &row.row.glyphs;
+        let (top, bottom) = (row.pos.y, row.pos.y + row.size.y);
+        for (i, a) in gl.iter().enumerate() {
+            // left-to-right if the text moves right around it
+            let ltr = gl.get(i + 1).is_some_and(|n| n.pos.x > a.pos.x) || i.checked_sub(1).is_some_and(|p| gl[p].pos.x < a.pos.x) || gl.len() == 1;
+            let (l, r) = if ltr { (a.pos.x, a.pos.x + a.advance_width) } else { (a.pos.x - a.advance_width, a.pos.x) };
+            out.push((egui::Rect::from_min_max(egui::pos2(l + row.pos.x, top), egui::pos2(r + row.pos.x, bottom)), ltr));
+        }
+        if row.ends_with_newline {
+            out.push((egui::Rect::NOTHING, true));
+        }
+    }
+    out
+}
+
 /// The link under `pos` (relative to where the galley is drawn), if any.
 pub fn link_at<'a>(g: &Galley, links: &'a [(std::ops::Range<usize>, Target)], pos: egui::Vec2) -> Option<&'a Target> {
     if links.is_empty() {
         return None;
     }
-    for row in &g.rows {
-        for gl in &row.row.glyphs {
-            let r = gl.logical_rect().translate(row.pos.to_vec2());
-            if r.contains(pos.to_pos2()) {
-                // the cursor just left of this glyph is its character's index
-                let c = g.cursor_from_pos(egui::vec2(r.left() + r.width() * 0.25, r.center().y)).index.0;
-                return links.iter().find(|(lr, _)| lr.contains(&c)).map(|(_, t)| t);
-            }
-        }
-    }
-    None
+    let c = char_rects(g).iter().position(|r| r.contains(pos.to_pos2()))?;
+    links.iter().find(|(lr, _)| lr.contains(&c)).map(|(_, t)| t)
 }
 
 /// X coordinate to pass to `Painter::galley` so the text sits inside [left, right].
@@ -431,6 +486,24 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
         return ui.fonts_mut(|f| f.layout_job(job));
     }
 
+    let mut g = logical_glyphs(&visual, &rows, &all_runs, &measure, width);
+    g.job = Arc::new(LayoutJob::single_section(text.to_owned(), fmt));
+    Arc::new(g)
+}
+
+/// A `TextEdit::layouter` that shows mixed Hebrew/English correctly (see [`edit_galley`]).
+pub fn layouter(font: FontId, multiline: bool) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> Arc<Galley> {
+    move |ui, buf, w| {
+        let color = ui.visuals().text_color();
+        edit_galley(ui, buf.as_str(), font.clone(), color, w, multiline)
+    }
+}
+
+/// Replaces each row's glyph list of a galley laid out in visual order with one glyph per
+/// *logical* character, at the x where the cursor goes before it (see [`edit_galley`]), so egui's
+/// cursor, selection and copy work on the text in reading order. `rows`: (row text, ends with
+/// a line break, right-to-left), the same rows as `visual`'s.
+fn logical_glyphs(visual: &Galley, rows: &[(String, bool, bool)], all_runs: &[Vec<(std::ops::Range<usize>, bool)>], measure: &dyn Fn(&str) -> f32, width: f32) -> Galley {
     let mut g: Galley = (*visual).clone();
     let mut right = g.rect.right();
     for (i, (t, newline, rtl)) in rows.iter().enumerate() {
@@ -517,20 +590,18 @@ fn edit_galley(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f
     g.rect.max.x = right.max(width);
     g.rect.min.x = g.rect.min.x.min(0.0);
     g.mesh_bounds = g.mesh_bounds.union(g.rect);
-    g.job = Arc::new(LayoutJob::single_section(text.to_owned(), fmt));
-    Arc::new(g)
-}
-
-/// A `TextEdit::layouter` that shows mixed Hebrew/English correctly (see [`edit_galley`]).
-pub fn layouter(font: FontId, multiline: bool) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> Arc<Galley> {
-    move |ui, buf, w| {
-        let color = ui.visuals().text_color();
-        edit_galley(ui, buf.as_str(), font.clone(), color, w, multiline)
-    }
+    g
 }
 
 /// Cursor index (in chars) closest to `p` (galley coordinates).
-fn cursor_at(g: &Galley, p: egui::Vec2) -> usize {
+pub fn cursor_at(g: &Galley, p: egui::Vec2) -> usize {
+    // on a character: before it if on its leading half (the left half of a left-to-right one,
+    // the right half of a right-to-left one), else after it. Where English meets Hebrew two
+    // cursor positions share an x, so going by the nearest x alone can pick the wrong one.
+    let pt = p.to_pos2();
+    if let Some((i, (r, ltr))) = char_spans(g).into_iter().enumerate().find(|(_, (r, _))| r.width() >= 1.0 && r.contains(pt)) {
+        return if (pt.x < r.center().x) == ltr { i } else { i + 1 };
+    }
     let mut base = 0;
     let mut best = (f32::INFINITY, 0usize);
     for row in &g.rows {
@@ -713,6 +784,53 @@ mod tests {
         // emoji inside Hebrew are their own pieces, in visual (right-to-left) order: egui only
         // reverses text within a piece, and splits pieces at every font change
         assert_eq!(runs("שלום לכולם ❤️ מה נשמע? 👍🏽", true), vec!["👍🏽", " מה נשמע? ", "❤️", "שלום לכולם "]);
+    }
+
+    /// Message text in any direction: the galley holds the text in reading order, every
+    /// character has a place on screen, a point on a character puts the cursor next to it, and
+    /// links are found where they're drawn.
+    #[test]
+    fn message_text_selects_in_reading_order() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::font_definitions());
+        let texts = [
+            "Call me when you can",
+            "שלום מתוק, איך היה היום?",
+            "היה טוב, סיימתי את ה-README של whatsapp-rs סוף סוף",
+            "שלום לכולם ❤️ מה נשמע? 👍🏽",
+            "תסתכל על https://example.com/page זה מגניב",
+            "a long English line that has to wrap onto a few rows in a narrow bubble",
+            "שורה ראשונה\nשורה שנייה עם English בתוכה",
+        ];
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                for text in texts {
+                    let rich = crate::format::parse(text, |_| None);
+                    let colors = RichColors { text: Color32::WHITE, link: Color32::WHITE, mention: Color32::WHITE };
+                    let (g, links) = galley_rich(ui.painter(), &rich, FontId::proportional(14.5), &colors, 160.0, usize::MAX);
+                    assert_eq!(g.job.text, text, "reading order");
+                    let n = text.chars().count();
+                    let rects = char_rects(&g);
+                    assert_eq!(rects.len(), n, "{text:?}: one place per character");
+                    let chars: Vec<char> = text.chars().collect();
+                    for (i, r) in rects.iter().enumerate() {
+                        if chars[i] == '\n' || r.width() < 1.0 {
+                            continue; // line breaks; the trailing chars of an emoji
+                        }
+                        let c = cursor_at(&g, r.center().to_vec2());
+                        assert!(c == i || c == i + 1, "{text:?}: char {i} {:?} at {r:?} gave cursor {c}", chars[i]);
+                    }
+                    if text.contains("https://") {
+                        let start = text.chars().position(|c| c == 'h').unwrap() + 3;
+                        let hit = link_at(&g, &links, rects[start].center().to_vec2());
+                        assert_eq!(hit, Some(&Target::Url("https://example.com/page".into())), "{text:?}");
+                        let word = link_at(&g, &links, rects[1].center().to_vec2());
+                        assert_eq!(word, None, "{text:?}: not a link");
+                    }
+                }
+            });
+            out.textures_delta.clear();
+        }
     }
 }
 

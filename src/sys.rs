@@ -215,3 +215,44 @@ pub fn claim_main_instance() -> bool {
         true
     }
 }
+
+/// A file's thumbnail as Explorer shows it (for a video, a frame from it): width, height and
+/// top-down BGRA pixels, at least `size` on its longer side when Windows has one that big.
+/// Call it on a thread of its own: it sets up a single-threaded COM apartment.
+pub fn shell_thumbnail(path: &std::path::Path, size: i32) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW, HGDIOBJ};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_THUMBNAILONLY};
+    unsafe {
+        let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let r = (|| {
+            let p = windows::core::HSTRING::from(path.as_os_str());
+            let f: IShellItemImageFactory = SHCreateItemFromParsingName(&p, None).ok()?;
+            let bmp = f.GetImage(SIZE { cx: size, cy: size }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+            let mut info = BITMAP::default();
+            GetObjectW(HGDIOBJ(bmp.0), std::mem::size_of::<BITMAP>() as i32, Some(&mut info as *mut BITMAP as *mut _));
+            let (w, h) = (info.bmWidth, info.bmHeight.abs());
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            let mut px = vec![0u8; (w.max(0) * h * 4) as usize];
+            let dc = CreateCompatibleDC(None);
+            let n = GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            (n > 0 && w > 0 && h > 0).then_some((w as u32, h as u32, px))
+        })();
+        if inited {
+            CoUninitialize();
+        }
+        r
+    }
+}

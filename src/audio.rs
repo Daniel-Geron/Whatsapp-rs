@@ -261,8 +261,11 @@ fn rand_serial() -> u32 {
 
 /// Decodes a voice or audio message: Opus in Ogg, MP3, or AAC in MP4.
 pub fn decode(bytes: &[u8]) -> Result<Pcm, String> {
+    // Ogg holds Opus (voice messages) or Vorbis (some music files)
     if bytes.starts_with(b"OggS") {
-        return decode_ogg_opus(bytes);
+        if let Ok(p) = decode_ogg_opus(bytes) {
+            return Ok(p);
+        }
     }
     decode_symphonia(bytes)
 }
@@ -506,6 +509,16 @@ fn open_output(pcm: Pcm, pos: Arc<AtomicU64>, paused: Arc<AtomicBool>, done: Arc
     }?;
     stream.play().map_err(|e| format!("Can't play audio: {e}"))?;
     Ok(stream)
+}
+
+/// The same sound in one channel: half the memory, for a long video's soundtrack.
+pub fn mono(p: Pcm) -> Pcm {
+    if p.channels <= 1 {
+        return p;
+    }
+    let c = p.channels;
+    let samples: Vec<f32> = p.samples.chunks_exact(c).map(|f| f.iter().sum::<f32>() / c as f32).collect();
+    Pcm { samples: Arc::new(samples), channels: 1, rate: p.rate }
 }
 
 /// Where a message's audio is kept once downloaded, so it plays again without the network.

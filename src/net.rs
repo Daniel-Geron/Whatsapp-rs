@@ -48,6 +48,8 @@ pub enum Net {
     Avatar { jid: String, bytes: Option<Vec<u8>> },
     /// Full-size image bytes for the viewer.
     Image { chat: String, id: String, result: Result<Vec<u8>, String> },
+    /// The sound of the video in the viewer, decoded.
+    VideoAudio { id: String, pcm: crate::audio::Pcm },
     /// A voice / audio message, downloaded and decoded for playing.
     Audio { chat: String, id: String, result: Result<crate::audio::Pcm, String> },
     /// About / group details for the info panel.
@@ -87,6 +89,9 @@ pub enum ChatAct {
     Star { id: String, sender: String, from_me: bool, on: bool },
     /// Delete a message on this device and the phone, not for anyone else.
     DeleteForMe { id: String, sender: String, from_me: bool, ts: i64 },
+    /// Mark a chat read or unread on every device (the phone keeps its own unread mark).
+    /// `last` is the chat's newest message: (id, sender, from_me, ts).
+    MarkRead { read: bool, last: Option<(String, String, bool, i64)> },
 }
 
 pub enum Meta {
@@ -246,7 +251,37 @@ impl Conn {
                 let data = std::fs::read(&path).map_err(|e| e.to_string())?;
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let mime = mime_for(&name);
-                let msg = if mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml" {
+                let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                let is_video_file = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "3gp");
+                let video = matches!(ext.as_str(), "mp4" | "m4v" | "mov").then(|| crate::media::mp4_info(&data)).flatten().filter(|v| v.playable);
+                if is_video_file && video.is_none() {
+                    let _ = tx.send(Net::Error(format!("Sent \"{name}\" as a file: WhatsApp only plays MP4 videos in H.264.")));
+                }
+                let msg = if let Some(v) = video {
+                    let thumb = crate::media::video_thumbnail(&path);
+                    let up = client.upload(data, MediaType::Video, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                    let mut vm = wa::message::VideoMessage::default();
+                    vm.url = Some(up.url);
+                    vm.direct_path = Some(up.direct_path);
+                    vm.media_key = Some(up.media_key.to_vec());
+                    vm.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+                    vm.file_sha256 = Some(up.file_sha256.to_vec());
+                    vm.file_length = Some(up.file_length);
+                    vm.media_key_timestamp = Some(up.media_key_timestamp);
+                    vm.mimetype = Some("video/mp4".into());
+                    vm.seconds = Some(v.seconds);
+                    if v.w > 0 && v.h > 0 {
+                        vm.width = Some(v.w);
+                        vm.height = Some(v.h);
+                    }
+                    vm.jpeg_thumbnail = thumb;
+                    if !caption.is_empty() {
+                        vm.caption = Some(caption.clone());
+                    }
+                    let mut m = wa::Message::default();
+                    m.video_message = MessageField::some(vm);
+                    m
+                } else if mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml" {
                     let (w, h, thumb) = crate::media::thumbnail(&data).unwrap_or((0, 0, vec![]));
                     let up = client.upload(data, MediaType::Image, UploadOptions::new()).await.map_err(|e| e.to_string())?;
                     let mut im = wa::message::ImageMessage::default();
@@ -294,6 +329,10 @@ impl Conn {
                 // let the UI show the real media message (thumbnail, file name) right away
                 if let Some(Item::New(mut local)) = convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
                     local.status = Status::Pending;
+                    // the file is right here: opening it or showing the photo needs no download
+                    if let Some(md) = local.media.as_mut() {
+                        md.local = Some(path.clone());
+                    }
                     let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(local))], live: false });
                     wake();
                 }
@@ -434,7 +473,7 @@ impl Conn {
             let r: Result<(), String> = async {
                 let data = std::fs::read(crate::media::sticker_path(&hash)).map_err(|e| e.to_string())?;
                 let animated = crate::media::webp_animated(&data);
-                let (w, h) = image::load_from_memory(&data).map(|i| (i.width(), i.height())).unwrap_or((512, 512));
+                let (w, h) = crate::media::load(&data).map(|i| (i.width(), i.height())).unwrap_or((512, 512));
                 let up = client.upload(data, MediaType::Sticker, UploadOptions::new()).await.map_err(|e| e.to_string())?;
                 let mut s = wa::message::StickerMessage::default();
                 s.url = Some(up.url);
@@ -537,11 +576,34 @@ impl Conn {
                 let result = r.and_then(|bytes| {
                     let path = crate::media::unique_download_path(&file_name);
                     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                    crate::media::mark_from_internet(&path);
                     Ok(path)
                 });
                 let _ = tx.send(Net::Downloaded { chat, id, result });
             }
             wake();
+        });
+    }
+
+    /// Downloads a photo in the background (a few at a time) and saves its bubble-sized
+    /// copy, so the bubble shows the real photo instead of the blurry embedded thumbnail.
+    pub fn fetch_preview(&self, key: String, proto: Vec<u8>) {
+        static LIMIT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        let Some(client) = self.client() else { return };
+        let wake = self.wake.clone();
+        let limit = LIMIT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(3))).clone();
+        self.rt.spawn(async move {
+            let _permit = limit.acquire().await;
+            let Ok(m) = wa::Message::decode_from_slice(&proto) else { return };
+            let Some(img) = m.image_message.as_option() else { return };
+            match client.download(img, DownloadLimits::default()).await {
+                Ok(bytes) => {
+                    if tokio::task::spawn_blocking(move || crate::media::save_preview(&key, &bytes)).await.unwrap_or(false) {
+                        wake();
+                    }
+                }
+                Err(e) => log::warn!("photo preview: {}", err_chain(&e)),
+            }
         });
     }
 
@@ -598,6 +660,18 @@ impl Conn {
                         let r = MessageRef::new(&j, mid, sj.as_ref(), *from_me).map_err(|e| s(&e))?;
                         client.chat_actions().delete_message_for_me(&r, true, Some(*ts)).await.map_err(|e| s(&e))
                     }
+                    ChatAct::MarkRead { read, last } => {
+                        let range = match last {
+                            Some((id, sender, from_me, ts)) => {
+                                let sj = sender.parse::<Jid>().ok();
+                                let mid = MessageId::try_from(id.as_str()).map_err(|e| s(&e))?;
+                                let r = MessageRef::new(&j, mid, sj.as_ref(), *from_me).map_err(|e| s(&e))?;
+                                Some(whatsapp_rust::message_range(*ts, None, [(r, *ts)]))
+                            }
+                            None => None,
+                        };
+                        client.chat_actions().mark_chat_as_read(&j, *read, range).await.map_err(|e| s(&e))
+                    }
                 }
             }
             .await;
@@ -613,6 +687,8 @@ impl Conn {
                     ChatAct::Ephemeral(_) => "change disappearing messages",
                     ChatAct::Star { .. } => "star the message",
                     ChatAct::DeleteForMe { .. } => "delete the message on your phone",
+                    ChatAct::MarkRead { read: true, .. } => "mark the chat as read on your phone",
+                    ChatAct::MarkRead { read: false, .. } => "mark the chat as unread on your phone",
                 };
                 let _ = tx.send(Net::Error(format!("Couldn't {what}: {e}")));
             } else if matches!(act, ChatAct::Add(_) | ChatAct::Remove(_) | ChatAct::Ephemeral(_) | ChatAct::Block(_)) {
@@ -759,7 +835,12 @@ impl Conn {
         self.rt.spawn(async move {
             let r: Result<Vec<u8>, String> = async {
                 let m = wa::Message::decode_from_slice(&proto).map_err(|e| e.to_string())?;
-                let a = m.audio_message.as_option().ok_or("not an audio message")?;
+                // audio messages, and music sent as a file
+                let a: &dyn Downloadable = match (m.audio_message.as_option(), m.document_message.as_option()) {
+                    (Some(a), _) => a,
+                    (None, Some(d)) => d,
+                    _ => return Err("not an audio message".into()),
+                };
                 client.download(a, DownloadLimits::default()).await.map_err(|e| err_chain(&e))
             }
             .await;
@@ -972,7 +1053,41 @@ pub fn mime_for(name: &str) -> &'static str {
 
 // ------------------------------------------------------------------ events
 
+/// Tells the app a LID's phone number when the library knows it, so a receipt, reaction or
+/// read mark addressed to the LID lands in the phone-number chat, not a new empty one.
+async fn learn_lid(client: &Client, jid: &Jid, emit: &impl Fn(Net)) {
+    if !jid_str(jid).ends_with("@lid") {
+        return;
+    }
+    if let Ok(Some(e)) = client.get_lid_pn_entry(jid).await {
+        emit(Net::Lid { lid: format!("{}@lid", e.lid), pn: format!("{}@s.whatsapp.net", e.phone_number) });
+    }
+}
+
 async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + Clone + Send + Sync + 'static) {
+    // events about a chat can name it by its LID; learn the phone number first
+    match &*ev {
+        Event::Messages(batch) => {
+            let mut seen = std::collections::HashSet::new();
+            for m in batch.iter() {
+                for j in [&m.info.source.chat, &m.info.source.sender] {
+                    if seen.insert(jid_str(j)) {
+                        learn_lid(&client, j, &emit).await;
+                    }
+                }
+            }
+        }
+        Event::Receipt(r) => {
+            learn_lid(&client, &r.source.chat, &emit).await;
+            learn_lid(&client, &r.source.sender, &emit).await;
+        }
+        Event::PinUpdate(e) => learn_lid(&client, &e.jid, &emit).await,
+        Event::ArchiveUpdate(e) => learn_lid(&client, &e.jid, &emit).await,
+        Event::MuteUpdate(e) => learn_lid(&client, &e.jid, &emit).await,
+        Event::MarkChatAsReadUpdate(e) => learn_lid(&client, &e.jid, &emit).await,
+        Event::DeleteMessageForMeUpdate(e) => learn_lid(&client, &e.chat_jid, &emit).await,
+        _ => {}
+    }
     match &*ev {
         Event::PairingQrCode(q) => emit(Net::Qr(q.code.clone())),
         Event::PairingQrCodesExhausted(_) => emit(Net::QrExpired),
@@ -1504,7 +1619,9 @@ pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, pus
         let thumb = t.jpeg_thumbnail.clone().unwrap_or_default();
         let url = t.matched_text.clone().unwrap_or_default();
         if !url.is_empty() && (!title.is_empty() || !thumb.is_empty()) {
-            let url = if url.starts_with("http") { url } else { format!("https://{url}") };
+            // the sender picks this, so only ever a web link (never file: or an app's scheme)
+            let lower = url.to_ascii_lowercase();
+            let url = if lower.starts_with("http://") || lower.starts_with("https://") { url } else { format!("https://{url}") };
             out.link = Some(crate::store::LinkPreview { url, title, description: t.description.clone().unwrap_or_default(), thumb });
         }
     } else if let Some(i) = m.image_message.as_option() {
@@ -1538,7 +1655,7 @@ pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, pus
         out.kind = Kind::Document;
         out.text = d.caption.clone().unwrap_or_default();
         let mut md = media(d.jpeg_thumbnail.as_ref(), d.mimetype.as_ref(), d.file_length);
-        md.file_name = d.file_name.clone().or_else(|| d.title.clone()).unwrap_or_else(|| "document".into());
+        md.file_name = crate::media::display_file_name(&d.file_name.clone().or_else(|| d.title.clone()).unwrap_or_else(|| "document".into()));
         out.media = Some(md);
         ctx = d.context_info.as_option();
     } else if let Some(s) = m.sticker_message.as_option() {

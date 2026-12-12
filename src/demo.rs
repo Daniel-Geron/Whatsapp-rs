@@ -93,6 +93,7 @@ pub fn store() -> Store {
     mine.reactions.push(("972502222222@s.whatsapp.net".into(), "👍".into()));
     c.upsert(mine);
     let mut doc = mk(false, "972503333333@s.whatsapp.net", 1500, "");
+    doc.id = "DEMOPDF".into();
     doc.kind = Kind::Document;
     doc.media = Some(Media { file_name: "Recipe - Grandma's cake.pdf".into(), size: 245_000, ..Default::default() });
     c.upsert(doc);
@@ -135,6 +136,22 @@ pub fn store() -> Store {
     c.upsert(mk(false, "15551234567@s.whatsapp.net", 3 * 3600, "Release build is 9 MB and idles at ~30 MB RAM"));
     c.upsert(mk(true, "", 3 * 3600 - 100, "Nice, no Electron 😎"));
     c.upsert(mk(false, "972505555555@s.whatsapp.net", 3 * 3600 - 50, "Can we ship it on Friday?"));
+    // media that plays in the app (the files come from the media cache; see media::cache_file)
+    let mut v = mk(false, "15551234567@s.whatsapp.net", 3 * 3600 - 45, "Demo of the release build");
+    v.id = "DEMOVIDEO".into();
+    v.kind = Kind::Video;
+    v.media = Some(Media { thumb: gradient_jpeg(320, 180, [40, 40, 60], [200, 120, 60]), w: 640, h: 360, seconds: 4, ..Default::default() });
+    c.upsert(v);
+    let mut g2 = mk(false, "972505555555@s.whatsapp.net", 3 * 3600 - 44, "");
+    g2.id = "DEMOGIF".into();
+    g2.kind = Kind::Gif;
+    g2.media = Some(Media { thumb: gradient_jpeg(240, 240, [90, 30, 120], [30, 160, 200]), w: 320, h: 320, ..Default::default() });
+    c.upsert(g2);
+    let mut a = mk(false, "15551234567@s.whatsapp.net", 3 * 3600 - 43, "");
+    a.id = "DEMOSONG".into();
+    a.kind = Kind::Document;
+    a.media = Some(Media { file_name: "Release theme.mp3".into(), size: 64_000, ..Default::default() });
+    c.upsert(a);
     s.chats.insert(w.into(), c);
 
     let alex = "15551234567@s.whatsapp.net";
@@ -164,6 +181,8 @@ pub fn store() -> Store {
 
     let mom = "972503333333@s.whatsapp.net";
     let mut c = Chat { id: mom.into(), ..Default::default() };
+    c.upsert(mk(false, mom, 9 * day + 300, "שלום מתוק, איך היה היום?"));
+    c.upsert(mk(true, "", 9 * day + 200, "היה טוב, סיימתי את ה-README של whatsapp-rs סוף סוף"));
     c.upsert(mk(false, mom, 9 * day, "Call me when you can ❤️"));
     let mut m = mk(true, "", 9 * day - 100, "Will do, Mom");
     m.status = Status::Read;

@@ -483,6 +483,23 @@ impl Store {
                 }
                 chat.last_ts = chat.last_ts.max(old.last_ts);
             }
+            // the same person under their number: message senders and reactions, so a
+            // reaction changed later replaces theirs instead of showing twice
+            for c in self.chats.values_mut() {
+                for m in &mut c.messages {
+                    if m.sender == lid {
+                        m.sender = pn.to_string();
+                    }
+                    if m.reactions.iter().any(|(w, _)| w == lid) {
+                        for r in &mut m.reactions {
+                            if r.0 == lid {
+                                r.0 = pn.to_string();
+                            }
+                        }
+                        dedupe_reactions(&mut m.reactions);
+                    }
+                }
+            }
             if let Some(c) = self.contacts.remove(lid) {
                 let e = self.contacts.entry(pn.to_string()).or_default();
                 if e.name.is_empty() {
@@ -494,6 +511,12 @@ impl Store {
             }
             self.dirty = true;
         }
+    }
+
+    /// Same person, phone-number id; "me" and our own JIDs stay "me".
+    pub fn canon_reactor(&self, who: &str) -> String {
+        let w = self.canon(who);
+        if who == "me" || (!self.me.is_empty() && w == self.me) || (!self.me_lid.is_empty() && who == self.me_lid) { "me".into() } else { w }
     }
 
     pub fn chat(&mut self, id: &str) -> &mut Chat {
@@ -591,12 +614,38 @@ mod b64 {
     }
 }
 
+/// One reaction per person: the last one wins.
+pub fn dedupe_reactions(r: &mut Vec<(String, String)>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut keep: Vec<(String, String)> = r.drain(..).rev().filter(|(w, _)| seen.insert(w.clone())).collect();
+    keep.reverse();
+    *r = keep;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn msg(id: &str, ts: i64) -> Msg {
         Msg { id: id.into(), ts, text: id.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn learning_a_number_merges_a_persons_reactions() {
+        let mut s = Store::default();
+        let mut m = msg("a", 10);
+        m.sender = "1@lid".into();
+        m.reactions = vec![("1@lid".into(), "👍".into()), ("2@lid".into(), "😂".into()), ("972@s.whatsapp.net".into(), "❤".into())];
+        s.chat("g@g.us").upsert(m);
+        s.learn_lid("1@lid", "972@s.whatsapp.net");
+        let m = &s.chats["g@g.us"].messages[0];
+        assert_eq!(m.sender, "972@s.whatsapp.net");
+        assert_eq!(m.reactions, vec![("2@lid".to_string(), "😂".to_string()), ("972@s.whatsapp.net".to_string(), "❤".to_string())]);
+        s.me = "5@s.whatsapp.net".into();
+        s.me_lid = "6@lid".into();
+        assert_eq!(s.canon_reactor("6@lid"), "me");
+        assert_eq!(s.canon_reactor("5@s.whatsapp.net"), "me");
+        assert_eq!(s.canon_reactor("1@lid"), "972@s.whatsapp.net");
     }
 
     #[test]

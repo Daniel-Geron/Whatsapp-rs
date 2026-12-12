@@ -28,6 +28,22 @@ pub fn first(text: &str) -> Option<String> {
     find(text).into_iter().next().map(|(_, u)| u)
 }
 
+/// Opens a link in the browser, if it is a web link. Links come from other people's
+/// messages, so anything else (file:, search-ms:, an app's own scheme) is ignored.
+pub fn open(url: &str) {
+    if is_web(url) {
+        let _ = open::that_detached(url);
+    } else {
+        log::warn!("not opening a non-web link");
+    }
+}
+
+fn is_web(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty() && !r.starts_with('/') && !url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"'))
+}
+
 fn link_in(text: &str, s: usize, e: usize) -> Option<(Range<usize>, String)> {
     let word = &text[s..e];
     let lead = word.find(|c: char| !matches!(c, '(' | '<' | '[' | '"' | '\'' | '«')).unwrap_or(word.len());
@@ -116,7 +132,7 @@ pub fn fetch(url: &str) -> Option<LinkPreview> {
 
 /// A JPEG small enough to ride inside the message (WhatsApp's `jpegThumbnail`).
 fn thumb(bytes: &[u8]) -> Option<Vec<u8>> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = crate::media::load(bytes)?;
     if img.width() < 16 || img.height() < 16 {
         return None;
     }
@@ -279,6 +295,20 @@ fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_web_links_open() {
+        for u in ["https://example.com", "http://a.io/x?y=1", "HTTPS://Example.com/"] {
+            assert!(is_web(u), "{u}");
+        }
+        for u in ["file:///C:/Windows/System32/calc.exe", "ms-settings:privacy","search-ms:query=x", "javascript:alert(1)", "https://", "https:///x", "httpx://a.com", "https://a.com\"onclick", "\\\\server\\share"] {
+            assert!(!is_web(u), "{u}");
+        }
+        // everything find() returns can be opened
+        for (_, u) in find("see github.com/x, www.a.co and https://b.dev/p.") {
+            assert!(is_web(&u), "{u}");
+        }
+    }
 
     #[test]
     fn finds_links_without_sentence_punctuation() {
