@@ -26,6 +26,7 @@ fn main() {
     }
     if !demo {
         FileLog::install();
+        let _ = std::thread::Builder::new().name("cache-cleanup".into()).spawn(media::prune_caches);
     }
     let (rgba, width, height) = icon::rgba(64);
     let viewport = egui::ViewportBuilder::default()

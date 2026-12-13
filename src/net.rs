@@ -4,6 +4,7 @@
 use crate::store::{Kind, Media, Msg, Quote, Status};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use whatsapp_rust::download::{DownloadLimits, Downloadable, MediaType};
 use whatsapp_rust::prelude::*;
@@ -140,6 +141,9 @@ pub struct Conn {
     tx: Sender<Net>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
+
+/// Whether the app wants to show as online (read when the connection comes up).
+static WANT_ONLINE: AtomicBool = AtomicBool::new(true);
 
 fn jid_str(j: &Jid) -> String {
     j.to_non_ad_string()
@@ -408,6 +412,18 @@ impl Conn {
                 for chunk in refs.chunks(50) {
                     let _ = client.mark_as_read(&chat_jid, sj.as_ref(), chunk).await;
                 }
+            }
+        });
+    }
+
+    /// Shows you as online (window in front) or offline to your contacts and phone.
+    pub fn set_online(&self, on: bool) {
+        WANT_ONLINE.store(on, Ordering::Relaxed);
+        let Some(client) = self.client() else { return };
+        self.rt.spawn(async move {
+            let r = if on { client.presence().set_available().await } else { client.presence().set_unavailable().await };
+            if let Err(e) = r {
+                log::warn!("presence: {e}");
             }
         });
     }
@@ -1104,7 +1120,11 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
                     name = client.push_name();
                 }
                 emit(Net::Me { pn, lid, name });
-                let _ = client.presence().set_available().await;
+                if WANT_ONLINE.load(Ordering::Relaxed) {
+                    let _ = client.presence().set_available().await;
+                } else {
+                    let _ = client.presence().set_unavailable().await;
+                }
             }
         }
         Event::Disconnected(_) => emit(Net::Disconnected),

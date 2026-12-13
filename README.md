@@ -50,6 +50,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **More message types:** events, group invitations, scheduled calls, round video messages, photos sent as an album, documents with a caption, business messages with buttons. Anything still unsupported says what type it is.
 - **Right-to-left text:** Hebrew and Arabic are right-aligned, and mixed Hebrew/English lines are in the right order.
 - **Media, inside the app:** photos show sharp in the chat (downloaded in the background, like on the phone). Click to open photos, stickers, **videos** (with play/pause, a seek bar, Space and ←/→), **GIFs** (on a loop), **PDFs** and text files in a full-window viewer; music sent as a file plays in the chat like a voice message. Other files open in their own app. Nothing goes to *Downloads* unless you ask (the viewer's download button, or right-click → *Save to Downloads*). Received programs (`.exe`, scripts, shortcuts…) are never run from a click: they're saved and shown in their folder.
+- **Keyboard:** Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / PageUp) go to the next or previous chat, Ctrl+F searches, and ↑ in an empty message box edits your last message.
 - **Selectable text:** drag across a message (Hebrew too) or double-click a word, then Ctrl+C or right-click → *Copy*.
 
 **Your chats**
@@ -64,14 +65,16 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 **Sync and desktop**
 - **Link with a QR code**, like WhatsApp Web (WhatsApp → Linked devices → Link a device). The session is remembered; you only scan once.
 - **History sync:** your recent chats and messages come from the phone when you link.
-- **Read receipts** are sent when you open a chat; read state, pins, mutes and archive status stay in sync with your phone.
+- **Read receipts** are sent when you open a chat, which opens at an *N unread messages* line when you have a lot to catch up on; read state, pins, mutes and archive status stay in sync with your phone.
 - **Profile pictures**, fetched as chats scroll into view and cached for two days.
 - **Windows notifications** for new messages while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of six built-in ones (Pop, Ding, Chime, Bubble, Marimba, Soft bell) or your own `.wav` / `.mp3`.
+- **Online only while you're here:** contacts see you online while the window is in front, and offline 30 seconds after you switch away, so your phone keeps notifying you as usual.
+- **Old media cleans itself up:** videos and files you opened in the app are kept for 30 days after you last opened them (2 GB at most). Your *Downloads* folder is never touched.
 - **Unread count in the window title**, e.g. *(3) WhatsApp* (muted, archived and hidden chats don't count).
 - **Light, dark or the same as Windows** (⋯ menu), with WhatsApp's colors.
 - Only one window runs; starting it again brings the open one to the front.
 
-Not yet: voice/video calls, playing videos inside the app, status updates, channels, and linking by phone number instead of QR.
+Not yet: voice/video calls, status updates, channels, and linking by phone number instead of QR.
 
 ## Screenshots
 

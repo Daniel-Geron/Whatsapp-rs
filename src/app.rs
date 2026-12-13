@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+/// Seconds after the window loses focus before you show as offline.
+const ONLINE_GRACE: u64 = 30;
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 const EMOJIS: &[&str] = &[
     "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "😚", "😋", "😛",
@@ -174,6 +176,12 @@ pub struct App {
     last_view_h: f32,
     /// A message to bring into view (reply quote or search result clicked).
     jump: Option<String>,
+    /// Where the unread messages began when the chat was opened: (chat, first unread id, count).
+    unread_mark: Option<(String, String, u32)>,
+    /// When the window lost focus (you show as offline a little after).
+    unfocused_since: Option<Instant>,
+    /// Whether WhatsApp was last told you're online.
+    online: bool,
     drafts: HashMap<String, String>,
     reply_to: Option<(String, String)>,
     editing: Option<(String, String)>,
@@ -529,6 +537,9 @@ impl App {
             scroll_to: None,
             last_view_h: 0.0,
             jump: None,
+            unread_mark: None,
+            unfocused_since: None,
+            online: true,
             drafts,
             reply_to: None,
             editing: None,
@@ -1258,7 +1269,45 @@ impl App {
         if let Some(conn) = &self.conn {
             conn.subscribe_presence(id.clone());
         }
+        self.unread_mark = None;
         self.mark_open_read();
+        // open at the first unread message when there are more than fit below it
+        if let Some((_, first, n)) = self.unread_mark.clone().filter(|(c, ..)| *c == id) {
+            if n >= 4 {
+                self.shown = self.shown.max(n as usize + 20).min(3000);
+                self.jump = Some(first);
+                self.stick_bottom = false;
+            }
+        }
+    }
+
+    /// Window-wide keys: Ctrl+Tab / Ctrl+Shift+Tab (also Ctrl+PageDown / PageUp) go to the
+    /// next or previous chat in the list, Ctrl+F searches.
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if self.dialog.is_some() || self.viewer.is_some() || self.attach.is_some() {
+            return;
+        }
+        let (prev, next, find) = ctx.input_mut(|i| {
+            let shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+            let prev = i.consume_key(shift, Key::Tab) || i.consume_key(egui::Modifiers::CTRL, Key::PageUp);
+            let next = i.consume_key(egui::Modifiers::CTRL, Key::Tab) || i.consume_key(egui::Modifiers::CTRL, Key::PageDown);
+            (prev, next, i.consume_key(egui::Modifiers::CTRL, Key::F))
+        });
+        if prev || next {
+            let list = self.visible_chats();
+            if !list.is_empty() {
+                let at = self.open.as_ref().and_then(|o| list.iter().position(|c| c == o));
+                let i = match at {
+                    Some(i) if next => (i + 1) % list.len(),
+                    Some(i) => (i + list.len() - 1) % list.len(),
+                    None => 0,
+                };
+                actions.push(Action::Open(list[i].clone()));
+            }
+        }
+        if find {
+            ctx.memory_mut(|m| m.request_focus(Id::new(("bidi_edit", "search"))));
+        }
     }
 
     /// Sends read receipts for the open chat's unread messages.
@@ -1273,6 +1322,11 @@ impl App {
             c.messages.iter().rev().filter(|m| !m.from_me).take(n.min(200)).map(|m| (m.id.clone(), m.sender.clone())).collect();
         let was_marked = c.marked_unread;
         let last = last_ref(c);
+        if c.unread > 0 {
+            if let Some((first, _)) = ids.last() {
+                self.unread_mark = Some((id.clone(), first.clone(), c.unread));
+            }
+        }
         c.unread = 0;
         c.marked_unread = false;
         self.store.dirty = true;
@@ -3464,6 +3518,16 @@ impl App {
                     });
                     ui.add_space(8.0);
                 }
+                if let Some((_, _, n)) = self.unread_mark.as_ref().filter(|(c, f, _)| c == id && *f == m.id) {
+                    ui.add_space(6.0);
+                    let t = if *n == 1 { "1 unread message".to_string() } else { format!("{n} unread messages") };
+                    let g = ui.painter().layout_no_wrap(t, font(12.5), pal.dim);
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y + 12.0), Sense::hover());
+                    ui.painter().rect_filled(r, 0.0, pal.system.gamma_multiply(0.6));
+                    ui.painter().galley(pos2(r.center().x - g.size().x / 2.0, r.top() + 6.0), g, pal.dim);
+                    ui.add_space(4.0);
+                    prev_sender = None;
+                }
                 let who = (m.from_me, m.sender.clone());
                 let first = prev_sender.as_ref() != Some(&who);
                 prev_sender = Some(who);
@@ -3499,7 +3563,13 @@ impl App {
         let mut fix = None;
         if let Some(j) = self.jump.take() {
             if let Some((_, y, mh)) = ys.iter().find(|(m, ..)| *m == j) {
-                fix = Some((y + mh / 2.0 - view_h / 2.0).clamp(0.0, max_off));
+                // the first unread goes near the top (its banner above it); anything else to the middle
+                let to = if self.unread_mark.as_ref().is_some_and(|(c, f, _)| c == id && *f == j) && self.highlight.as_ref().is_none_or(|(h, _)| *h != j) {
+                    y - 40.0
+                } else {
+                    y + mh / 2.0 - view_h / 2.0
+                };
+                fix = Some(to.clamp(0.0, max_off));
             }
         } else if !stick && !self.at_bottom {
             if let Some((_, _, old)) = self.anchor.as_ref().filter(|(c, ..)| c == id) {
@@ -4370,8 +4440,20 @@ impl App {
             child.memory_mut(|m| m.request_focus(text_id));
         }
         let has_focus = child.memory(|m| m.has_focus(text_id));
+        // Up in an empty box edits your last message (if it can still be edited), as on WhatsApp Web
+        let last_mine = (draft.is_empty() && self.editing.is_none() && picks.is_empty())
+            .then(|| self.store.chats.get(chat))
+            .flatten()
+            .and_then(|c| c.messages.iter().rev().find(|m| m.from_me && m.kind != Kind::System))
+            .filter(|m| matches!(m.kind, Kind::Text) && !m.revoked && now() - m.ts < 15 * 60)
+            .map(|m| m.id.clone());
         let mut send = false;
         if has_focus {
+            if let Some(mid) = &last_mine {
+                if child.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)) {
+                    actions.push(Action::Edit(chat.to_string(), mid.clone()));
+                }
+            }
             // egui's `consume_key` would also match Shift+Enter, which must insert a new line
             child.input_mut(|i| {
                 let before = i.events.len();
@@ -5510,6 +5592,23 @@ impl crate::backend::App for App {
             self.mark_open_read();
         }
         self.focused = focused;
+        // Show as online only while the window is in front (like WhatsApp Web), so your
+        // phone still notifies you and contacts don't see you online all day.
+        if focused {
+            self.unfocused_since = None;
+        } else if self.unfocused_since.is_none() {
+            self.unfocused_since = Some(Instant::now());
+        }
+        let want = self.unfocused_since.is_none_or(|t| t.elapsed() < Duration::from_secs(ONLINE_GRACE));
+        if want != self.online {
+            self.online = want;
+            if let Some(conn) = &self.conn {
+                conn.set_online(want);
+            }
+        }
+        if let Some(t) = self.unfocused_since.filter(|_| self.online) {
+            ctx.request_repaint_after(Duration::from_secs(ONLINE_GRACE).saturating_sub(t.elapsed()) + Duration::from_millis(200));
+        }
         // Ctrl+V of a photo or of files copied in Explorer, and files dropped on the window
         let paste_key = crate::backend::PASTE_KEY.swap(false, std::sync::atomic::Ordering::Relaxed);
         if self.open.is_some() && self.viewer.is_none() {
@@ -5588,6 +5687,7 @@ impl crate::backend::App for App {
             }
             Phase::Ready => {}
         }
+        self.shortcuts(&ctx, &mut actions);
         let full = ui.max_rect();
         let side_w = (full.width() * 0.32).clamp(300.0, 460.0);
         let side = Rect::from_min_size(full.min, vec2(side_w, full.height()));

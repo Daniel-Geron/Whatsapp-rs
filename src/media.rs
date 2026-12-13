@@ -239,7 +239,56 @@ pub fn cache_file(key: &str, name: &str, kind: crate::store::Kind) -> PathBuf {
             Kind::Audio | Kind::Voice => "m4a",
             _ => "bin",
         }.to_string());
-    dir.join(format!("{safe}.{ext}"))
+    let path = dir.join(format!("{safe}.{ext}"));
+    touch(&path);
+    path
+}
+
+/// Marks a cached file as just used, so the cache cleanup keeps it.
+fn touch(path: &std::path::Path) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// Clears old files out of the media caches, once at startup (on its own thread): opened
+/// media not used for 30 days (and the oldest beyond 2 GB), photo previews after 90 days.
+/// Stickers stay (favorites and the picker use them).
+pub fn prune_caches() {
+    let day = 86400;
+    let base = crate::store::data_dir();
+    let freed = prune_dir(&base.join("media"), 30 * day, 2 << 30) + prune_dir(&base.join("previews"), 90 * day, 512 << 20);
+    if freed > 0 {
+        log::info!("cache cleanup freed {} MB", freed >> 20);
+    }
+}
+
+/// Deletes files older than `max_age` seconds, then the oldest until the folder is under
+/// `max_bytes`. Returns the bytes freed.
+fn prune_dir(dir: &std::path::Path, max_age: u64, max_bytes: u64) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    files.sort_by_key(|(t, ..)| *t);
+    let mut total: u64 = files.iter().map(|(_, n, _)| n).sum();
+    let mut freed = 0;
+    for (t, n, path) in files {
+        let age = now.duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+        if age < max_age && total <= max_bytes {
+            break; // sorted oldest first: everything after is newer
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= n;
+            freed += n;
+        }
+    }
+    freed
 }
 
 fn ext_of(name: &str) -> String {
@@ -261,7 +310,9 @@ pub fn preview_path(key: &str) -> PathBuf {
     let dir = crate::store::data_dir().join("previews");
     let _ = std::fs::create_dir_all(&dir);
     let safe: String = key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    dir.join(format!("{safe}.jpg"))
+    let path = dir.join(format!("{safe}.jpg"));
+    touch(&path);
+    path
 }
 
 /// Saves a sharp copy of a photo, small enough for its bubble (on high-DPI screens too).
@@ -351,6 +402,26 @@ pub fn stage_image(img: &egui::ColorImage) -> Option<Staged> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_cleanup_removes_old_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("wrs-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = std::time::Duration::from_secs(86400);
+        let now = std::time::SystemTime::now();
+        for (name, age, size) in [("old", 40, 10), ("mid", 5, 600), ("new", 1, 600), ("today", 0, 10)] {
+            let p = dir.join(name);
+            std::fs::write(&p, vec![0u8; size]).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(now - day * age).unwrap();
+        }
+        // "old" is past 30 days; then "mid" goes to get under 1000 bytes
+        assert_eq!(super::prune_dir(&dir, 30 * 86400, 1000), 610);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["new", "today"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use std::path::Path;
 
     #[test]
