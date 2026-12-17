@@ -217,6 +217,17 @@ pub fn galley(p: &Painter, text: &str, font: FontId, color: Color32, width: f32,
     p.layout_job(job(p, text, TextFormat::simple(font, color), width, max_rows))
 }
 
+/// Text someone else chose (a name, a file name) for an ordinary egui label or button, which
+/// would otherwise show the Latin parts of Hebrew text backwards ("docx" as "xcod").
+pub fn label(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32, max_rows: usize) -> egui::WidgetText {
+    let mut job = job(ui.painter(), text, TextFormat::simple(font, color), width, max_rows);
+    if max_rows == 1 {
+        // sits where the widget puts it, like any other label
+        job.halign = Align::LEFT;
+    }
+    ui.painter().layout_job(job).into()
+}
+
 /// What a click on part of a message opens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
@@ -366,25 +377,6 @@ fn find_wrapped(hay: &str, needle: &str, used: &[std::ops::Range<usize>]) -> Opt
 /// edge in left-to-right text, its right edge in right-to-left text (see [`logical_glyphs`]).
 pub fn char_rects(g: &Galley) -> Vec<egui::Rect> {
     char_spans(g).into_iter().map(|(r, _)| r).collect()
-}
-
-/// [`char_rects`], each with whether its character runs left to right.
-fn char_spans(g: &Galley) -> Vec<(egui::Rect, bool)> {
-    let mut out = vec![];
-    for row in &g.rows {
-        let gl = &row.row.glyphs;
-        let (top, bottom) = (row.pos.y, row.pos.y + row.size.y);
-        for (i, a) in gl.iter().enumerate() {
-            // left-to-right if the text moves right around it
-            let ltr = gl.get(i + 1).is_some_and(|n| n.pos.x > a.pos.x) || i.checked_sub(1).is_some_and(|p| gl[p].pos.x < a.pos.x) || gl.len() == 1;
-            let (l, r) = if ltr { (a.pos.x, a.pos.x + a.advance_width) } else { (a.pos.x - a.advance_width, a.pos.x) };
-            out.push((egui::Rect::from_min_max(egui::pos2(l + row.pos.x, top), egui::pos2(r + row.pos.x, bottom)), ltr));
-        }
-        if row.ends_with_newline {
-            out.push((egui::Rect::NOTHING, true));
-        }
-    }
-    out
 }
 
 /// The link under `pos` (relative to where the galley is drawn), if any.
@@ -593,31 +585,67 @@ fn logical_glyphs(visual: &Galley, rows: &[(String, bool, bool)], all_runs: &[Ve
     g
 }
 
-/// Cursor index (in chars) closest to `p` (galley coordinates).
-pub fn cursor_at(g: &Galley, p: egui::Vec2) -> usize {
-    // on a character: before it if on its leading half (the left half of a left-to-right one,
-    // the right half of a right-to-left one), else after it. Where English meets Hebrew two
-    // cursor positions share an x, so going by the nearest x alone can pick the wrong one.
-    let pt = p.to_pos2();
-    if let Some((i, (r, ltr))) = char_spans(g).into_iter().enumerate().find(|(_, (r, _))| r.width() >= 1.0 && r.contains(pt)) {
-        return if (pt.x < r.center().x) == ltr { i } else { i + 1 };
+// also part of egui itself, for text boxes (see build.ps1)
+#[path = "../patches/egui-text.rs"]
+mod egui_text;
+use egui_text::char_spans;
+
+/// How much a click selects, and dragging after it extends by.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Unit {
+    Char,
+    Word,
+    Paragraph,
+}
+
+impl Unit {
+    /// From which click in a row it is.
+    pub fn of_clicks(n: u32) -> Unit {
+        match n {
+            0 | 1 => Unit::Char,
+            2 => Unit::Word,
+            _ => Unit::Paragraph,
+        }
     }
-    let mut base = 0;
-    let mut best = (f32::INFINITY, 0usize);
-    for row in &g.rows {
-        let n = row.glyphs.len();
-        let (top, bottom) = (row.pos.y, row.pos.y + row.size.y);
-        let dy = if p.y < top { top - p.y } else if p.y > bottom { p.y - bottom } else { 0.0 };
-        for k in 0..=n {
-            let x = row.pos.x + row.x_offset(egui::epaint::text::CharIndex(k));
-            let d = dy * 1000.0 + (x - p.x).abs();
-            if d < best.0 {
-                best = (d, base + k);
+}
+
+/// The chars that a click at `p` (galley coordinates) selects; empty for [`Unit::Char`].
+pub fn unit_at(g: &Galley, p: egui::Vec2, unit: Unit) -> std::ops::Range<usize> {
+    let text = &g.job.text;
+    if unit == Unit::Char {
+        let c = cursor_at(g, p);
+        return c..c;
+    }
+    // the character at `p`, or the closest one on the closest row
+    let dist = |v: f32, a: f32, b: f32| (a - v).max(v - b).max(0.0);
+    let mut best = (f32::INFINITY, 0);
+    for (i, r) in char_rects(g).into_iter().enumerate().filter(|(_, r)| r.width() > 0.0) {
+        let d = dist(p.y, r.top(), r.bottom()) * 1000.0 + dist(p.x, r.left(), r.right());
+        if d < best.0 {
+            best = (d, i);
+        }
+    }
+    let i = best.1;
+    if unit == Unit::Word {
+        return egui_text::word_range(text, i, true);
+    }
+    let (mut start, mut end, mut n) = (0, None, 0);
+    for (k, c) in text.chars().enumerate() {
+        if c == '\n' {
+            if k < i {
+                start = k + 1;
+            } else if end.is_none() {
+                end = Some(k);
             }
         }
-        base += n + usize::from(row.ends_with_newline);
+        n = k + 1;
     }
-    best.1
+    start..end.unwrap_or(n)
+}
+
+/// Cursor index (in chars) closest to `p` (galley coordinates).
+pub fn cursor_at(g: &Galley, p: egui::Vec2) -> usize {
+    egui_text::cursor_at(g, p).0
 }
 
 /// Backspace / Delete next to an emoji made of several chars (❤️, 👍🏽, 👨‍👩‍👧) removes the whole
@@ -712,19 +740,9 @@ pub fn text_edit(
             }
         });
     }
-    let pressed = ui.input(|i| i.pointer.any_pressed());
     let mut lay = layouter(font.clone(), multiline);
     let te = if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text) };
     let out = cfg(te.id(id).font(font).layouter(&mut lay)).show(ui);
-    if pressed && out.response.response.is_pointer_button_down_on() && has_rtl(&out.galley.job.text) {
-        if let Some(p) = out.response.response.interact_pointer_pos() {
-            let idx = cursor_at(&out.galley, p - out.galley_pos);
-            let mut st = out.state.clone();
-            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(idx))));
-            st.store(ui.ctx(), id);
-            ui.ctx().request_repaint();
-        }
-    }
     snap_cursor(ui, id, text, before);
     (out.response.response, out.galley.rows.len())
 }
@@ -761,6 +779,16 @@ mod tests {
     }
 
     #[test]
+    fn hebrew_file_names_keep_their_type() {
+        // in the order drawn, left to right: the type is its own run and reads forwards
+        for rtl in [true, false] {
+            let r = runs("מסמך חשוב.docx", rtl);
+            assert!(r.iter().any(|s| s.contains("docx")), "{r:?}");
+            assert!(r.iter().all(|s| !(has_rtl(s) && s.contains("docx"))), "{r:?}");
+        }
+    }
+
+    #[test]
     fn mixed_runs_stay_separate_and_visual() {
         // RTL paragraph: visual left-to-right is "12:30", " בשעה ", "Dan", " פגישה עם" (each RTL
         // run logical; the shaper reverses it)
@@ -784,6 +812,94 @@ mod tests {
         // emoji inside Hebrew are their own pieces, in visual (right-to-left) order: egui only
         // reverses text within a piece, and splits pieces at every font change
         assert_eq!(runs("שלום לכולם ❤️ מה נשמע? 👍🏽", true), vec!["👍🏽", " מה נשמע? ", "❤️", "שלום לכולם "]);
+    }
+
+    #[test]
+    fn double_click_selects_one_word() {
+        let pick = |t: &str, i: usize, exact: bool| t.chars().skip(egui_text::word_range(t, i, exact).start).take(egui_text::word_range(t, i, exact).len()).collect::<String>();
+        // anywhere on the word, its edges included, with the space after it as in other apps
+        for i in 0..=5 {
+            assert_eq!(pick("hello world", i, false), "hello ", "cursor {i}");
+        }
+        for i in 6..=11 {
+            assert_eq!(pick("hello world", i, false), "world", "cursor {i}");
+        }
+        assert_eq!(pick("hello   world", 6, true), "hello   ");
+        assert_eq!(pick("don't stop", 1, true), "don't ");
+        assert_eq!(pick("say \"hi\" now", 5, true), "hi", "not the quotes");
+        assert_eq!(pick("hello, world", 2, true), "hello");
+        assert_eq!(pick("hello, world", 5, true), ", ");
+        assert_eq!(pick("hello, world", 5, false), "hello");
+        // Hebrew, with the marks that belong inside words
+        assert_eq!(pick("הוא בצה\"ל היום", 5, true), "בצה\"ל ");
+        assert_eq!(pick("ה-README של", 4, true), "README ");
+        // an emoji is whole; line breaks stay out
+        assert_eq!(pick("hi 👨‍👩‍👧 yo", 5, true), "👨‍👩‍👧 ");
+        assert_eq!(pick("one\ntwo", 3, false), "one");
+        assert_eq!(pick("one\n  two", 4, false), "  ");
+        assert_eq!(pick("", 0, false), "");
+        assert_eq!(pick("one", 3, false), "one");
+    }
+
+    /// Double-clicking and dragging in a real text box and triple-clicking, with mouse events.
+    #[test]
+    fn text_box_double_click() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::font_definitions());
+        let mut t = 0.0;
+        for (text, at, want) in [("hello brave world", 8, "brave "), ("hello brave world", 10, "brave "), ("שלום עולם יפה", 6, "עולם ")] {
+            let mut s = text.to_string();
+            let id = egui::Id::new(("bidi_edit", text));
+            let mut place = egui::Pos2::ZERO;
+            t += 5.0;
+            let mut frame = |events: Vec<egui::Event>, place: &mut egui::Pos2| {
+                t += 0.05;
+                let input = egui::RawInput { time: Some(t), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 200.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let (r, _) = text_edit(ui, &mut s, FontId::proportional(15.0), true, text, |t| t.frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(400.0));
+                    let g = edit_galley(ui, text, FontId::proportional(15.0), Color32::WHITE, 400.0, true);
+                    // near the trailing edge of that character
+                    let (c, ltr) = char_spans(&g)[at];
+                    *place = r.rect.min + egui::vec2(if ltr { c.right() - 1.0 } else { c.left() + 1.0 }, c.center().y);
+                });
+                out.textures_delta.clear();
+            };
+            frame(vec![], &mut place);
+            frame(vec![], &mut place);
+            let b = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let sel = || {
+                let r = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap().as_sorted_char_range();
+                text.chars().skip(r.start.0).take(r.end.0 - r.start.0).collect::<String>()
+            };
+            let p = place;
+            frame(vec![egui::Event::PointerMoved(p)], &mut place);
+            frame(vec![b(p, true)], &mut place);
+            frame(vec![b(p, false)], &mut place);
+            frame(vec![b(p, true)], &mut place);
+            assert_eq!(sel(), want, "while the button is still down");
+            frame(vec![b(p, false)], &mut place);
+            assert_eq!(sel(), want, "after letting go");
+            frame(vec![b(p, true)], &mut place);
+            frame(vec![b(p, false)], &mut place);
+            assert_eq!(sel(), text, "triple-click");
+            // dragging from there to the start
+            t += 5.0;
+            let mut frame = |events: Vec<egui::Event>| {
+                t += 0.05;
+                let input = egui::RawInput { time: Some(t), events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 200.0))), ..Default::default() };
+                ctx.run_ui(input, |ui| {
+                    text_edit(ui, &mut s, FontId::proportional(15.0), true, text, |t| t.frame(egui::Frame::NONE).margin(egui::Margin::ZERO).desired_width(400.0));
+                })
+                .textures_delta
+                .clear();
+            };
+            let start = egui::pos2(if has_rtl(text) { 400.0 } else { 0.0 }, p.y);
+            frame(vec![b(p, true)]);
+            frame(vec![egui::Event::PointerMoved(p.lerp(start, 0.5))]);
+            frame(vec![egui::Event::PointerMoved(start)]);
+            frame(vec![b(start, false)]);
+            assert_eq!(sel(), text.chars().take(at + 1).collect::<String>(), "dragging");
+        }
     }
 
     /// Message text in any direction: the galley holds the text in reading order, every

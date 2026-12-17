@@ -45,6 +45,7 @@ pub mod icon {
     pub const TIMER: &str = "\u{E916}";
     pub const ADD_PERSON: &str = "\u{E8FA}";
     pub const POLL: &str = "\u{E9D2}";
+    pub const RETRY: &str = "\u{E72C}";
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +165,9 @@ fn read_first(names: &[&str]) -> Option<Vec<u8>> {
 /// of bundling any.
 pub fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(font_definitions());
+    // double-clicks as fast or slow as set in Windows (egui's own limit is a hasty 0.3 s)
+    let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    ctx.options_mut(|o| o.input_options.max_double_click_delay = f64::from(ms) / 1000.0);
 }
 
 pub fn font_definitions() -> FontDefinitions {

@@ -34,6 +34,7 @@ pub fn store() -> Store {
         ("15551234567@s.whatsapp.net", "Alex Chen"),
         ("972504444444@s.whatsapp.net", ""),
         ("972505555555@s.whatsapp.net", "Noa"),
+        ("972506666666@s.whatsapp.net", "נועה כהן"),
     ];
     for (j, n) in people {
         s.contacts.insert(j.into(), Contact { name: n.into(), push_name: if n.is_empty() { "Ronen".into() } else { String::new() } });
@@ -200,6 +201,12 @@ pub fn store() -> Store {
     let mut c = Chat { id: noa.into(), hidden: true, unread: 3, ..Default::default() };
     c.upsert(mk(false, noa, 100, "This chat is hidden"));
     s.chats.insert(noa.into(), c);
+
+    // a Hebrew name
+    let hebrew = "972506666666@s.whatsapp.net";
+    let mut c = Chat { id: hebrew.into(), ..Default::default() };
+    c.upsert(mk(false, hebrew, 12 * day, "נתראה ביום חמישי בצה\"ל, או hello brave world"));
+    s.chats.insert(hebrew.into(), c);
 
     for (i, h) in ["demo-1", "demo-2", "demo-4", "demo-5"].iter().enumerate() {
         s.stickers.push(crate::store::FavSticker { hash: h.to_string(), proto: vec![], ts: now - i as i64 });

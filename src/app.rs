@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+/// Videos up to this size download as they come into view, for a sharp picture in the chat.
+const AUTO_VIDEO: u64 = 16 << 20;
 /// Seconds after the window loses focus before you show as offline.
 const ONLINE_GRACE: u64 = 30;
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
@@ -88,6 +90,8 @@ impl Viewer {
 #[derive(Clone)]
 enum Action {
     Open(String),
+    /// Send again a message of yours that failed (chat, id).
+    Retry(String, String),
     Reply(String, String),
     React(String, String, String),
     Copy(String),
@@ -186,6 +190,8 @@ pub struct App {
     reply_to: Option<(String, String)>,
     editing: Option<(String, String)>,
     avatars: HashMap<String, Avatar>,
+    /// The picture shown large (contact or group info), in full quality.
+    big_avatar: Option<(String, TextureHandle)>,
     avatar_fetches: usize,
     thumbs: HashMap<String, Option<TextureHandle>>,
     /// Animated stickers: frames by sticker hash, kept only while one is playing.
@@ -244,10 +250,14 @@ pub struct App {
     pal: Pal,
     groups_fetched: bool,
     pending_sends: HashSet<String>,
+    /// Receipts that came before their message: message id -> ticks.
+    early_receipts: HashMap<String, Status>,
     highlight: Option<(String, Instant)>,
     focus_composer: bool,
     /// Selected text in a message: (chat, message id, anchor, cursor), in characters.
     msg_sel: Option<(String, String, usize, usize)>,
+    /// What the click that started `msg_sel` selected; dragging always keeps it selected.
+    msg_sel_from: (std::ops::Range<usize>, bidi::Unit),
     /// Files from the Open dialog, the clipboard or a drop, prepared on a worker thread.
     picked: Arc<std::sync::Mutex<Vec<media::Staged>>>,
     /// A sound file chosen in the (off-thread) Open dialog, waiting to be applied.
@@ -544,6 +554,7 @@ impl App {
             reply_to: None,
             editing: None,
             avatars: HashMap::new(),
+            big_avatar: None,
             avatar_fetches: 0,
             thumbs: HashMap::new(),
             anim_frames: HashMap::new(),
@@ -581,9 +592,11 @@ impl App {
             pal: theme::pal(true),
             groups_fetched: false,
             pending_sends: HashSet::new(),
+            early_receipts: HashMap::new(),
             highlight: None,
             focus_composer: false,
             msg_sel: None,
+            msg_sel_from: (0..0, bidi::Unit::Char),
             // `--demo --sound <file>`: as if that file was chosen in ⋯ → Choose…, for testing
             sound_pick: Arc::new(std::sync::Mutex::new(if demo { std::env::args().skip_while(|a| a != "--sound").nth(1).map(PathBuf::from) } else { None })),
             picked: Arc::new(std::sync::Mutex::new(match std::env::args().skip_while(|a| a != "--attach").nth(1) {
@@ -752,26 +765,28 @@ impl App {
             }
             Net::Receipt { chat, ids, status } => {
                 let chat = self.store.canon(&chat);
-                if let Some(c) = self.store.chats.get_mut(&chat) {
-                    for id in ids {
-                        if let Some(i) = c.find(&id) {
-                            let m = &mut c.messages[i];
+                for id in ids {
+                    // A receipt can name the other person by their LID before that's known to be
+                    // the same chat, so a message not in the named chat is looked for everywhere.
+                    let found = self.store.chats.get(&chat).and_then(|c| c.find(&id)).map(|i| (chat.clone(), i)).or_else(|| {
+                        self.store.chats.iter().find_map(|(k, c)| c.find(&id).map(|i| (k.clone(), i)))
+                    });
+                    match found {
+                        Some((k, i)) => {
+                            let m = &mut self.store.chats.get_mut(&k).unwrap().messages[i];
                             if m.from_me && m.status < status {
                                 m.status = status;
+                                self.store.dirty = true;
                             }
                         }
-                    }
-                    self.store.dirty = true;
-                } else {
-                    // a server ack names the recipient as a LID sometimes; look everywhere
-                    for c in self.store.chats.values_mut() {
-                        for id in &ids {
-                            if let Some(i) = c.find(id) {
-                                let m = &mut c.messages[i];
-                                if m.from_me && m.status < status {
-                                    m.status = status;
-                                }
+                        // the receipt beat its message here (a message sent from your phone,
+                        // say): keep it for when the message comes
+                        None => {
+                            if self.early_receipts.len() > 2000 {
+                                self.early_receipts.clear();
                             }
+                            let e = self.early_receipts.entry(id).or_insert(status);
+                            *e = (*e).max(status);
                         }
                     }
                 }
@@ -864,7 +879,7 @@ impl App {
                     }
                 }
                 if let Some(e) = error {
-                    self.notice(format!("Message not sent: {e}"));
+                    self.notice(format!("Message not sent: {}", crate::net::short_error(&e)));
                 }
                 self.store.dirty = true;
             }
@@ -894,6 +909,10 @@ impl App {
                         // kept in the media cache: "Save" copies it, and it opens again offline
                         let path = media::cache_file(&format!("{chat}/{id}"), &v.name, v.kind);
                         let _ = std::fs::write(&path, &bytes);
+                        if matches!(v.kind, Kind::Video | Kind::Gif) {
+                            // a sharp frame for its bubble, now that the video is here
+                            self.preview_fetching.remove(&format!("{chat}/{id}"));
+                        }
                         self.show_file(ctx, path);
                     }
                     Err(e) => v.error = Some(format!("Couldn't load this: {e}")),
@@ -907,18 +926,28 @@ impl App {
             Net::Avatar { jid, bytes } => {
                 self.avatar_fetches = self.avatar_fetches.saturating_sub(1);
                 let jid = self.store.canon(&jid);
-                let tex = bytes.as_deref().and_then(|b| {
-                    let _ = std::fs::write(avatar_path(&jid), b);
-                    media::decode(b, 96)
-                });
-                let a = match tex {
-                    Some(img) => Avatar::Tex(ctx.load_texture(format!("av-{jid}"), img, TextureOptions::LINEAR)),
-                    None => {
-                        let _ = std::fs::write(avatar_path(&jid), b"");
-                        Avatar::None
+                let path = avatar_path(&jid);
+                match bytes {
+                    Ok(b) => {
+                        let b = b.unwrap_or_default();
+                        let _ = std::fs::write(&path, &b);
+                        let _ = std::fs::remove_file(old_avatar_path(&path));
+                        let a = match media::decode(&b, small_avatar(ctx)) {
+                            Some(img) => Avatar::Tex(ctx.load_texture(format!("av-{jid}"), img, TextureOptions::LINEAR)),
+                            None => Avatar::None,
+                        };
+                        if self.big_avatar.as_ref().is_some_and(|(j, _)| *j == jid) {
+                            self.big_avatar = None;
+                        }
+                        self.avatars.insert(jid, a);
                     }
-                };
-                self.avatars.insert(jid, a);
+                    // keep the picture from last time, if there is one
+                    Err(()) => {
+                        if matches!(self.avatars.get(&jid), Some(Avatar::Loading)) {
+                            self.avatars.insert(jid, Avatar::None);
+                        }
+                    }
+                }
             }
             Net::StickerFile { hash, ok } => {
                 // a failed one stays in `sticker_fetching`, so it isn't retried every frame
@@ -1107,6 +1136,9 @@ impl App {
                 if m.from_me && m.status == Status::Pending && !self.pending_sends.contains(&m.id) {
                     m.status = Status::Sent;
                 }
+                if let Some(st) = self.early_receipts.remove(&m.id).filter(|_| m.from_me) {
+                    m.status = m.status.max(st);
+                }
                 let notify = live && !m.from_me;
                 let preview = self.preview(&m);
                 let sender = m.sender.clone();
@@ -1177,6 +1209,23 @@ impl App {
                 c.messages[i].text = text;
                 c.messages[i].edited = true;
             }
+            Item::Hd { target, msg } => {
+                if !self.store.chat(&chat).set_hd(&target, &msg) {
+                    // the first copy never came: this one is the message, then
+                    self.apply(chat, Item::New(*msg), live);
+                    return;
+                }
+                // what was kept of the small copy
+                let key = format!("{chat}/{target}");
+                if let Some(m) = self.store.chats.get(&chat).and_then(|c| c.find(&target).map(|i| &c.messages[i])) {
+                    if let Some(md) = &m.media {
+                        let _ = std::fs::remove_file(media::cache_file(&key, &md.file_name, m.kind));
+                    }
+                }
+                let _ = std::fs::remove_file(media::preview_path(&key));
+                self.previews.remove(&key);
+                self.preview_fetching.remove(&key);
+            }
             Item::Revoke { target } => {
                 if self.store.chats.get(&chat).and_then(|c| c.find(&target)).is_none() {
                     self.wait_for(chat, target.clone(), Item::Revoke { target });
@@ -1236,6 +1285,7 @@ impl App {
         self.store = Store::default();
         self.open = None;
         self.avatars.clear();
+        self.big_avatar = None;
         self.thumbs.clear();
         self.groups_fetched = false;
         self.phase = Phase::Starting;
@@ -1701,6 +1751,37 @@ impl App {
                     self.open = None;
                 }
             }
+            Action::Retry(c, id) => {
+                let Some(conn) = &self.conn else { return };
+                let Some(ch) = self.store.chats.get(&c) else { return };
+                let Some(i) = ch.find(&id) else { return };
+                let m = ch.messages[i].clone();
+                let ephemeral = ch.ephemeral;
+                let md = m.media.clone().unwrap_or_default();
+                // the same message id: nothing of it reached WhatsApp, or it's ignored as a repeat
+                match m.kind {
+                    Kind::Sticker if media::sticker_path(&md.hash).exists() => conn.send_sticker(c.clone(), id.clone(), md.hash.clone(), ephemeral),
+                    Kind::Text => {
+                        let quote = m.quote.clone().map(|q| {
+                            let mine = self.store.is_me(&self.store.canon(&q.sender));
+                            (q, mine)
+                        });
+                        conn.send_text(c.clone(), id.clone(), m.text.clone(), quote, m.mentions.clone(), m.link.clone(), ephemeral);
+                    }
+                    _ if md.local.as_ref().is_some_and(|p| p.exists()) && m.kind != Kind::Voice => {
+                        conn.send_file(c.clone(), id.clone(), md.local.clone().unwrap(), m.text.clone(), ephemeral);
+                    }
+                    _ => {
+                        self.notice("This message can't be sent again from here. Send it again from the start.");
+                        return;
+                    }
+                }
+                self.pending_sends.insert(id.clone());
+                if let Some(m) = self.store.chats.get_mut(&c).and_then(|ch| ch.find(&id).map(|i| &mut ch.messages[i])) {
+                    m.status = Status::Pending;
+                }
+                self.store.dirty = true;
+            }
             Action::SendSticker(c, hash) => {
                 if self.demo {
                     self.notice("Demo mode: nothing is sent.");
@@ -1890,15 +1971,20 @@ impl App {
         if self.demo || !self.preview_fetching.insert(key.clone()) {
             return None;
         }
-        if let Some(local) = md.local.clone().filter(|p| p.exists()) {
+        let video = matches!(m.kind, Kind::Video | Kind::Gif);
+        let cached = video.then(|| media::cache_file(&key, &md.file_name, m.kind));
+        if let Some(local) = md.local.clone().or(cached.clone()).filter(|p| p.exists()) {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                if std::fs::read(&local).is_ok_and(|b| media::save_preview(&key, &b)) {
+                let ok = if video { media::save_video_preview(&key, &local) } else { std::fs::read(&local).is_ok_and(|b| media::save_preview(&key, &b)) };
+                if ok {
                     ctx.request_repaint();
                 }
             });
+        } else if video && md.size > AUTO_VIDEO {
+            // a big one waits for a click
         } else if let (Some(conn), true) = (&self.conn, self.connected && !md.proto.is_empty()) {
-            conn.fetch_preview(key, md.proto.clone());
+            conn.fetch_preview(key, md.proto.clone(), cached);
         } else {
             // not connected yet: try again later
             self.preview_fetching.remove(&key);
@@ -2115,29 +2201,42 @@ impl App {
             Some(_) => return None,
             None => {}
         }
-        // disk cache (a day old at most); an empty file means "has no picture"
+        // disk cache (two days old at most); an empty file means "has no picture"
         let p = avatar_path(jid);
-        if let Ok(meta) = std::fs::metadata(&p) {
-            let fresh = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86400 * 2));
-            if fresh || self.conn.is_none() {
-                let a = std::fs::read(&p)
-                    .ok()
-                    .and_then(|b| media::decode(&b, 96))
-                    .map(|img| Avatar::Tex(self.ctx_load(&format!("av-{jid}"), img)))
-                    .unwrap_or(Avatar::None);
-                let t = if let Avatar::Tex(t) = &a { Some(t.clone()) } else { None };
-                self.avatars.insert(jid.to_string(), a);
-                return t;
-            }
+        let fresh = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86400 * 2));
+        let fetch = !fresh && self.connected && self.conn.is_some() && self.avatar_fetches < 4 && !jid.ends_with("@lid");
+        if !fresh && !fetch && self.conn.is_some() {
+            return None; // its turn comes
         }
-        if self.connected && self.avatar_fetches < 4 && !jid.ends_with("@lid") {
-            if let Some(c) = &self.conn {
-                self.avatar_fetches += 1;
-                self.avatars.insert(jid.to_string(), Avatar::Loading);
-                c.fetch_avatar(jid.to_string());
-            }
+        // an old picture is shown until the new one is here
+        let max = CTX.with(|c| c.borrow().as_ref().map_or(96, small_avatar));
+        let img = std::fs::read(&p).or_else(|_| std::fs::read(old_avatar_path(&p))).ok().and_then(|b| media::decode(&b, max));
+        let tex = img.map(|img| self.ctx_load(&format!("av-{jid}"), img));
+        let a = match &tex {
+            Some(t) => Avatar::Tex(t.clone()),
+            None if fetch => Avatar::Loading,
+            None => Avatar::None,
+        };
+        self.avatars.insert(jid.to_string(), a);
+        if let Some(c) = self.conn.as_ref().filter(|_| fetch) {
+            self.avatar_fetches += 1;
+            c.fetch_avatar(jid.to_string());
         }
-        None
+        tex
+    }
+
+    /// The picture for showing large, as sharp as it gets.
+    fn big_avatar(&mut self, jid: &str) -> Option<TextureHandle> {
+        let small = self.avatar(jid)?;
+        if let Some((_, t)) = self.big_avatar.as_ref().filter(|(j, _)| j == jid) {
+            return Some(t.clone());
+        }
+        // (twice its size on screen, so it scales down cleanly)
+        let max = CTX.with(|c| c.borrow().as_ref().map_or(1.0, |c| c.pixels_per_point()) * 280.0) as u32;
+        let Some(img) = std::fs::read(avatar_path(jid)).ok().and_then(|b| media::decode(&b, max)) else { return Some(small) };
+        let t = self.ctx_load(&format!("big-av-{jid}"), img);
+        self.big_avatar = Some((jid.to_string(), t.clone()));
+        Some(t)
     }
 
     /// The current frame of an animated sticker shown at `place` (a message, or the picker).
@@ -2241,23 +2340,23 @@ impl App {
         let p = ui.painter();
         let c = rect.center();
         let r = rect.width() / 2.0;
-        if let Some(tex) = self.avatar(jid) {
+        if let Some(tex) = if r > 40.0 { self.big_avatar(jid) } else { self.avatar(jid) } {
             let p = ui.painter();
-            // round mask: draw the image, then a ring the background color is not needed with a
-            // rounded rect image (egui rounds images via `rect_filled` + texture)
+            // a disc of the picture, fading out over its last pixel for a smooth edge
+            let px = 1.0 / ui.ctx().pixels_per_point();
             let mut mesh = egui::Mesh::with_texture(tex.id());
-            let n = 40;
+            let n = if r > 40.0 { 96 } else { 40 };
             mesh.vertices.push(egui::epaint::Vertex { pos: c, uv: pos2(0.5, 0.5), color: Color32::WHITE });
             for i in 0..=n {
                 let a = i as f32 / n as f32 * std::f32::consts::TAU;
                 let (s, co) = a.sin_cos();
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: c + vec2(co, s) * r,
-                    uv: pos2(0.5 + co * 0.5, 0.5 + s * 0.5),
-                    color: Color32::WHITE,
-                });
+                for (edge, color) in [(r - px, Color32::WHITE), (r, Color32::TRANSPARENT)] {
+                    let k = 0.5 * edge / r;
+                    mesh.vertices.push(egui::epaint::Vertex { pos: c + vec2(co, s) * edge, uv: pos2(0.5 + co * k, 0.5 + s * k), color });
+                }
                 if i > 0 {
-                    mesh.indices.extend_from_slice(&[0, i as u32, i as u32 + 1]);
+                    let o = 2 * i as u32 - 1; // the last two points: inner, outer; then the new two
+                    mesh.indices.extend_from_slice(&[0, o, o + 2, o, o + 1, o + 2, o + 1, o + 3, o + 2]);
                 }
             }
             p.add(egui::Shape::mesh(mesh));
@@ -3266,7 +3365,8 @@ impl App {
             let text = |ui: &mut Ui, t: &str| {
                 egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 24, top: 2, bottom: 0 }).show(ui, |ui| {
                     ui.set_width(w - 48.0);
-                    ui.add(egui::Label::new(egui::RichText::new(t).font(font(15.0)).color(pal.text)).wrap());
+                    let t = bidi::label(ui, t, font(15.0), pal.text, w - 48.0, 60);
+                    ui.add(egui::Label::new(t));
                 });
             };
             ui.add_space(24.0);
@@ -3275,7 +3375,8 @@ impl App {
             ui.add_space(12.0);
             let g = bidi::galley(ui.painter(), &name, font(21.0), pal.text, w - 40.0, 2);
             let (nr, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
-            ui.painter().galley(pos2(nr.center().x - g.size().x / 2.0, nr.top()), g, pal.text);
+            let left = nr.center().x - g.size().x / 2.0;
+            put(ui.painter(), g, left, nr.top(), pal.text);
             let sub = if is_group {
                 info.as_ref().map_or("Group".to_string(), |i| format!("Group · {} members", i.members.len()))
             } else {
@@ -3380,10 +3481,10 @@ impl App {
                     }
                     let (cs, mm) = (chat_s.clone(), m.clone());
                     resp.context_menu(|ui| {
-                        if ui.button(format!("Message {mname}")).clicked() {
+                        if ui.button(bidi::label(ui, &format!("Message {mname}"), font(14.0), pal.text, 320.0, 1)).clicked() {
                             actions.push(Action::Open(mm.clone()));
                         }
-                        if me_admin && ui.button(egui::RichText::new(format!("Remove {mname}")).color(pal.danger)).clicked() {
+                        if me_admin && ui.button(bidi::label(ui, &format!("Remove {mname}"), font(14.0), pal.danger, 320.0, 1)).clicked() {
                             actions.push(Action::Ask(cs.clone(), format!("Remove {mname} from the group?"), "Remove".into(), ChatAct::Remove(mm.clone())));
                         }
                     });
@@ -3688,7 +3789,7 @@ impl App {
                 if m.kind == Kind::Sticker && !md.hash.is_empty() {
                     thumb_tex = self.sticker_tex(&md.hash, &md.proto);
                 }
-                if m.kind == Kind::Image {
+                if matches!(m.kind, Kind::Image | Kind::Video | Kind::Gif) {
                     thumb_tex = self.preview_tex(ui.ctx(), chat, m);
                 }
                 if thumb_tex.is_none() && !md.thumb.is_empty() {
@@ -3947,37 +4048,38 @@ impl App {
             let gx = bidi::draw_x(&g, left, left + cw);
             let gh = g.size().y;
             let at = pos2(gx, y);
-            // the text is selectable: drag, or double-click a word; Ctrl+C or Copy copies it.
+            // the text is selectable (see below); Ctrl+C or Copy copies it.
             // Done here rather than by egui, whose selection only knows left-to-right text.
             // the whole width of the bubble, so a drag can start just before the first letter
             let text_rect = g.rect.translate(vec2(at.x, at.y));
             let tresp = ui.interact(Rect::from_x_y_ranges(b.x_range(), text_rect.y_range()), Id::new(("body", chat, &m.id)), Sense::click_and_drag());
             let hit = tresp.hover_pos().and_then(|hp| bidi::link_at(&g, &body_links, hp - at)).cloned();
             let mine = |s: &Option<(String, String, usize, usize)>| s.as_ref().is_some_and(|(c, i, ..)| c == chat && *i == m.id);
-            if tresp.drag_started() {
-                if let Some(o) = ui.input(|i| i.pointer.press_origin()) {
-                    let a = bidi::cursor_at(&g, o - at);
-                    self.msg_sel = Some((chat.to_string(), m.id.clone(), a, a));
+            // as in other apps: a press starts a selection, a double-click selects the word and a
+            // triple-click the paragraph (dragging on adds whole ones), Shift+click extends
+            let (pressed, down, shift, clicks) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.modifiers.shift, i.pointer.press_click_count()));
+            if pressed && tresp.hovered() {
+                if let Some(pp) = ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos())) {
+                    let unit = bidi::Unit::of_clicks(clicks);
+                    let r = bidi::unit_at(&g, pp - at, unit);
+                    if shift && unit == bidi::Unit::Char && mine(&self.msg_sel) {
+                        if let Some(sel) = self.msg_sel.as_mut() {
+                            sel.3 = r.start;
+                            self.msg_sel_from = (sel.2..sel.2, unit);
+                        }
+                    } else {
+                        self.msg_sel = Some((chat.to_string(), m.id.clone(), r.start, r.end));
+                        self.msg_sel_from = (r, unit);
+                    }
                 }
-            }
-            if tresp.dragged() && mine(&self.msg_sel) {
+            } else if pressed && mine(&self.msg_sel) {
+                self.msg_sel = None;
+            } else if down && mine(&self.msg_sel) && (tresp.dragged() || (tresp.is_pointer_button_down_on() && self.msg_sel_from.1 != bidi::Unit::Char)) {
                 if let (Some(pp), Some(sel)) = (tresp.interact_pointer_pos(), self.msg_sel.as_mut()) {
-                    sel.3 = bidi::cursor_at(&g, pp - at);
+                    let (from, unit) = &self.msg_sel_from;
+                    let r = bidi::unit_at(&g, pp - at, *unit);
+                    (sel.2, sel.3) = if r.start < from.start { (from.end, r.start) } else { (from.start, r.end.max(from.end)) };
                 }
-            }
-            if tresp.double_clicked() {
-                if let Some(pp) = tresp.interact_pointer_pos() {
-                    let chars: Vec<char> = g.job.text.chars().collect();
-                    let c = bidi::cursor_at(&g, pp - at).min(chars.len());
-                    let word = |ch: &char| ch.is_alphanumeric() || *ch == '_' || *ch == '\'' || *ch == '"';
-                    let a = (0..c).rev().take_while(|&k| word(&chars[k])).last().unwrap_or(c);
-                    let b = (c..chars.len()).take_while(|&k| word(&chars[k])).last().map_or(c, |k| k + 1);
-                    self.msg_sel = Some((chat.to_string(), m.id.clone(), a, b));
-                }
-            } else if mine(&self.msg_sel) && ui.input(|i| i.pointer.primary_pressed()) && !tresp.hovered() {
-                self.msg_sel = None;
-            } else if tresp.clicked() && mine(&self.msg_sel) {
-                self.msg_sel = None;
             }
             if let Some((_, _, a, b)) = self.msg_sel.clone().filter(|_| mine(&self.msg_sel)) {
                 let (a, b) = (a.min(b), a.max(b));
@@ -4114,6 +4216,9 @@ impl App {
                 if ui.button(format!("{}   {}", icon::STICKER, if *fav { "Remove from favorites" } else { "Add to favorite stickers" })).clicked() {
                     actions.push(Action::FavSticker(hash.clone(), proto.clone(), !fav));
                 }
+            }
+            if m.from_me && m.status == Status::Error && ui.button(format!("{}   Try again", icon::RETRY)).clicked() {
+                actions.push(Action::Retry(chat_s.clone(), mid.clone()));
             }
             if ui.button(format!("{}   Forward", icon::FORWARD)).clicked() {
                 actions.push(Action::Forward(chat_s.clone(), mid.clone()));
@@ -4361,7 +4466,9 @@ impl App {
             let br = Rect::from_min_size(pos2(r.left() + 16.0, top + 8.0), vec2(r.width() - 70.0, 52.0));
             ui.painter().rect_filled(br, 8.0, if pal.dark { theme::hex(0x1d282f) } else { theme::hex(0xe9edef) });
             ui.painter().rect_filled(Rect::from_min_size(br.min, vec2(4.0, br.height())), CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, col);
-            ui.painter().text(pos2(br.left() + 14.0, br.top() + 15.0), Align2::LEFT_CENTER, name, bold(13.0), col);
+            let g = bidi::galley(ui.painter(), &name, bold(13.0), col, br.width() - 30.0, 1);
+            let name_y = br.top() + 15.0 - g.size().y / 2.0;
+            put(ui.painter(), g, br.left() + 14.0, name_y, col);
             let g = bidi::galley(ui.painter(), &text.replace('\n', " "), font(13.5), pal.dim, br.width() - 30.0, 1);
             put(ui.painter(), g, br.left() + 14.0, br.top() + 27.0, pal.dim);
             let xr = Rect::from_center_size(pos2(r.right() - 30.0, br.center().y), vec2(30.0, 30.0));
@@ -4674,7 +4781,7 @@ impl App {
             egui::Frame::popup(ui.style()).fill(card).inner_margin(18.0).corner_radius(12.0).show(ui, |ui| {
                 let w = 460.0f32.min(screen.width() - 80.0);
                 ui.set_width(w);
-                ui.label(egui::RichText::new(format!("Send to {name}")).font(bold(16.0)).color(pal.text));
+                ui.label(bidi::label(ui, &format!("Send to {name}"), bold(16.0), pal.text, w, 1));
                 ui.add_space(10.0);
                 if let Some(t) = &tex {
                     let s = t.size_vec2();
@@ -4686,7 +4793,11 @@ impl App {
                     for f in files.iter().take(6) {
                         let n = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         let size = std::fs::metadata(f).map(|m| media::human_size(m.len())).unwrap_or_default();
-                        ui.label(egui::RichText::new(format!("{}   {n}   {size}", icon::DOC)).font(font(13.5)).color(pal.text));
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(icon::DOC).font(font(13.5)).color(pal.text));
+                            ui.label(bidi::label(ui, &media::display_file_name(&n), font(13.5), pal.text, w - 110.0, 1));
+                            ui.label(egui::RichText::new(size).font(font(13.5)).color(pal.dim));
+                        });
                     }
                     if files.len() > 6 {
                         ui.label(egui::RichText::new(format!("and {} more", files.len() - 6)).font(font(13.0)).color(pal.dim));
@@ -4853,7 +4964,7 @@ impl App {
             Dialog::Confirm { text, button, chat, act } => {
                 let (mut yes, mut no) = (false, false);
                 let close = self.modal(ctx, "confirm", 380.0, |ui| {
-                    ui.label(egui::RichText::new(&text).font(font(15.0)).color(pal.text));
+                    ui.label(bidi::label(ui, &text, font(15.0), pal.text, ui.available_width(), 10));
                     ui.add_space(16.0);
                     ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         yes = ui.add(egui::Button::new(egui::RichText::new(&button).font(bold(14.0)).color(Color32::WHITE)).fill(pal.danger).min_size(vec2(96.0, 34.0)).corner_radius(17.0)).clicked();
@@ -4889,7 +5000,7 @@ impl App {
                             let mut drop = None;
                             for (k, j) in picked.iter().enumerate() {
                                 let n = names.get(j.as_str()).copied().unwrap_or(j.as_str());
-                                if ui.add(egui::Button::new(egui::RichText::new(format!("{n}  ✕")).font(font(13.0))).corner_radius(12.0)).clicked() {
+                                if ui.add(egui::Button::new(bidi::label(ui, &format!("{n}  ✕"), font(13.0), pal.text, 360.0, 1)).corner_radius(12.0)).clicked() {
                                     drop = Some(k);
                                 }
                             }
@@ -4914,7 +5025,10 @@ impl App {
                         for (j, n) in &shown[range] {
                             let mut on = picked.contains(j);
                             let label = if j.ends_with("@s.whatsapp.net") && !n.starts_with('+') { format!("{n}   {}", crate::store::pretty_number(j)) } else { n.clone() };
-                            let changed = ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| check(ui, &mut on, egui::RichText::new(label).font(font(14.5))).changed()).inner;
+                            let changed = ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let t = bidi::label(ui, &label, font(14.5), pal.text, (ui.available_width() - 34.0).max(50.0), 1);
+                                check(ui, &mut on, t).changed()
+                            }).inner;
                             if changed {
                                 if on {
                                     picked.push(j.clone());
@@ -5229,7 +5343,7 @@ impl App {
             egui::Area::new(Id::new(("notice", i))).fixed_pos(pos2(screen.center().x, y)).pivot(Align2::CENTER_TOP).order(egui::Order::Tooltip).show(ctx, |ui| {
                 egui::Frame::NONE.fill(if pal.dark { theme::hex(0xe9edef) } else { theme::hex(0x111b21) }).corner_radius(8.0).inner_margin(vec2(16.0, 10.0)).show(ui, |ui| {
                     ui.set_max_width(440.0);
-                    ui.label(egui::RichText::new(t).font(font(14.0)).color(if pal.dark { theme::hex(0x111b21) } else { Color32::WHITE }));
+                    ui.label(bidi::label(ui, t, font(14.0), if pal.dark { theme::hex(0x111b21) } else { Color32::WHITE }, 440.0, 12));
                 });
             });
             y -= 50.0;
@@ -5261,7 +5375,17 @@ fn avatar_path(jid: &str) -> PathBuf {
     let d = crate::store::data_dir().join("avatars");
     let _ = std::fs::create_dir_all(&d);
     let name: String = jid.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
-    d.join(format!("{name}.jpg"))
+    d.join(format!("{name}.full.jpg"))
+}
+
+/// Where versions up to 0.2.2 kept the small preview of the picture at `path`.
+fn old_avatar_path(path: &std::path::Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().replace(".full.jpg", ".jpg"))
+}
+
+/// Pixels for a picture in the chat list: twice its size there, so it scales down cleanly.
+fn small_avatar(ctx: &egui::Context) -> u32 {
+    (98.0 * ctx.pixels_per_point()).round().clamp(96.0, 320.0) as u32
 }
 
 /// Draws a galley with its left edge at `x`, whatever its alignment (right-to-left galleys
@@ -5306,7 +5430,9 @@ fn info_row(ui: &mut Ui, pal: Pal, ic: &str, text: &str, col: Color32) -> egui::
     }
     let ic_col = if col == pal.text { pal.dim } else { col };
     ui.painter().text(pos2(r.left() + 36.0, r.center().y), Align2::CENTER_CENTER, ic, font(17.0), ic_col);
-    ui.painter().text(pos2(r.left() + 68.0, r.center().y), Align2::LEFT_CENTER, text, font(15.0), col);
+    let g = bidi::galley(ui.painter(), text, font(15.0), col, (r.width() - 84.0).max(20.0), 1);
+    let top = r.center().y - g.size().y / 2.0;
+    put(ui.painter(), g, r.left() + 68.0, top, col);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

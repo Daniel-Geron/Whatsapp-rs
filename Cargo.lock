@@ -892,8 +892,6 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31ec8afef9124ff0d878187fc02023e61af8823e328bbefd4a4c2b112ca438b"
 dependencies = [
  "accesskit",
  "ahash",
@@ -4156,7 +4154,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "whatsapp-rs"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "base64 0.23.1",

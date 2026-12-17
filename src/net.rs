@@ -46,7 +46,8 @@ pub enum Net {
     /// Our send finished: (chat, id, ok).
     Sent { chat: String, id: String, error: Option<String> },
     Downloaded { chat: String, id: String, result: Result<PathBuf, String> },
-    Avatar { jid: String, bytes: Option<Vec<u8>> },
+    /// `Ok(None)`: no picture (or it's hidden); `Err`: couldn't be fetched.
+    Avatar { jid: String, bytes: Result<Option<Vec<u8>>, ()> },
     /// Full-size image bytes for the viewer.
     Image { chat: String, id: String, result: Result<Vec<u8>, String> },
     /// The sound of the video in the viewer, decoded.
@@ -107,6 +108,8 @@ pub enum Item {
     React { target: String, who: String, emoji: String },
     Edit { target: String, text: String },
     Revoke { target: String },
+    /// The HD copy of a photo or video sent before it (WhatsApp sends a small one first).
+    Hd { target: String, msg: Box<Msg> },
     /// An encrypted poll vote: (poll id, voter, payload, iv). Decrypted with the poll's secret.
     PollVote { target: String, voter: String, payload: Vec<u8>, iv: Vec<u8> },
     /// A poll vote as option hashes (SHA-256 of the option names).
@@ -140,6 +143,68 @@ pub struct Conn {
     client: Arc<Mutex<Option<Arc<Client>>>>,
     tx: Sender<Net>,
     wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Uploads media, waiting and trying again (2, 5 and 10 s later) when WhatsApp's media
+/// servers are busy or down for a moment (5xx, 429, network errors), as the phone does.
+async fn upload(client: &Client, data: Vec<u8>, kind: MediaType) -> Result<whatsapp_rust::upload::UploadResponse, String> {
+    let waits = [2, 5, 10];
+    let mut attempt = 0;
+    loop {
+        match client.upload(data.clone(), kind, UploadOptions::new()).await {
+            Ok(up) => return Ok(up),
+            Err(e) => {
+                let e = e.to_string();
+                let status = upload_status(&e);
+                let transient = status.is_none_or(|s| s >= 500 || s == 429 || s == 408);
+                if transient && attempt < waits.len() {
+                    log::warn!("upload attempt {} failed ({}), trying again", attempt + 1, status.map_or("network".to_string(), |s| s.to_string()));
+                    tokio::time::sleep(std::time::Duration::from_secs(waits[attempt])).await;
+                    attempt += 1;
+                    continue;
+                }
+                log::warn!("upload failed: {}", short_error(&e));
+                return Err(match status {
+                    Some(s) if s >= 500 => format!("WhatsApp's media servers are having trouble (error {s}). Try again in a few minutes."),
+                    Some(s) => format!("WhatsApp didn't accept the upload (error {s})."),
+                    None => format!("Couldn't upload: {}", short_error(&e)),
+                });
+            }
+        }
+    }
+}
+
+/// The ticks a message of yours earned, from the per-person receipts a history sync carries:
+/// the least anyone got to (in a group, blue only once everyone listed has read it).
+fn receipts_status(receipts: &[wa::UserReceipt]) -> Option<Status> {
+    receipts
+        .iter()
+        .map(|u| {
+            if u.played_timestamp.is_some() {
+                Status::Played
+            } else if u.read_timestamp.is_some() {
+                Status::Read
+            } else if u.receipt_timestamp.is_some() {
+                Status::Delivered
+            } else {
+                Status::Sent
+            }
+        })
+        .min()
+}
+
+/// The HTTP status in an upload error ("Upload failed 503 body=...").
+fn upload_status(e: &str) -> Option<u16> {
+    let rest = &e[e.find("Upload failed ")? + 14..];
+    rest.get(..3)?.parse().ok()
+}
+
+/// An error made fit for a notice: the first line, without any server page attached, at
+/// most 200 characters.
+pub fn short_error(e: &str) -> String {
+    let e = e.split(" body=").next().unwrap_or(e);
+    let e = e.split(['<', '\n']).next().unwrap_or(e).trim();
+    if e.chars().count() > 200 { format!("{}…", e.chars().take(200).collect::<String>()) } else { e.to_string() }
 }
 
 /// Whether the app wants to show as online (read when the connection comes up).
@@ -263,7 +328,7 @@ impl Conn {
                 }
                 let msg = if let Some(v) = video {
                     let thumb = crate::media::video_thumbnail(&path);
-                    let up = client.upload(data, MediaType::Video, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                    let up = upload(&client, data, MediaType::Video).await?;
                     let mut vm = wa::message::VideoMessage::default();
                     vm.url = Some(up.url);
                     vm.direct_path = Some(up.direct_path);
@@ -287,7 +352,7 @@ impl Conn {
                     m
                 } else if mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml" {
                     let (w, h, thumb) = crate::media::thumbnail(&data).unwrap_or((0, 0, vec![]));
-                    let up = client.upload(data, MediaType::Image, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                    let up = upload(&client, data, MediaType::Image).await?;
                     let mut im = wa::message::ImageMessage::default();
                     im.url = Some(up.url);
                     im.direct_path = Some(up.direct_path);
@@ -311,7 +376,7 @@ impl Conn {
                     m.image_message = MessageField::some(im);
                     m
                 } else {
-                    let up = client.upload(data, MediaType::Document, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                    let up = upload(&client, data, MediaType::Document).await?;
                     let mut d = wa::message::DocumentMessage::default();
                     d.url = Some(up.url);
                     d.direct_path = Some(up.direct_path);
@@ -490,7 +555,7 @@ impl Conn {
                 let data = std::fs::read(crate::media::sticker_path(&hash)).map_err(|e| e.to_string())?;
                 let animated = crate::media::webp_animated(&data);
                 let (w, h) = crate::media::load(&data).map(|i| (i.width(), i.height())).unwrap_or((512, 512));
-                let up = client.upload(data, MediaType::Sticker, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                let up = upload(&client, data, MediaType::Sticker).await?;
                 let mut s = wa::message::StickerMessage::default();
                 s.url = Some(up.url);
                 s.direct_path = Some(up.direct_path);
@@ -603,7 +668,8 @@ impl Conn {
 
     /// Downloads a photo in the background (a few at a time) and saves its bubble-sized
     /// copy, so the bubble shows the real photo instead of the blurry embedded thumbnail.
-    pub fn fetch_preview(&self, key: String, proto: Vec<u8>) {
+    /// A video is kept whole at `video`, so it also plays at once.
+    pub fn fetch_preview(&self, key: String, proto: Vec<u8>, video: Option<PathBuf>) {
         static LIMIT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
         let Some(client) = self.client() else { return };
         let wake = self.wake.clone();
@@ -611,14 +677,28 @@ impl Conn {
         self.rt.spawn(async move {
             let _permit = limit.acquire().await;
             let Ok(m) = wa::Message::decode_from_slice(&proto) else { return };
-            let Some(img) = m.image_message.as_option() else { return };
-            match client.download(img, DownloadLimits::default()).await {
+            let d: &dyn Downloadable = if let Some(x) = m.image_message.as_option() {
+                x
+            } else if let Some(x) = m.video_message.as_option().or(m.ptv_message.as_option()) {
+                x
+            } else {
+                return;
+            };
+            match client.download(d, DownloadLimits::default()).await {
                 Ok(bytes) => {
-                    if tokio::task::spawn_blocking(move || crate::media::save_preview(&key, &bytes)).await.unwrap_or(false) {
+                    let save = move || match video {
+                        Some(path) => {
+                            // written aside first: the viewer may look for it at any moment
+                            let tmp = path.with_extension("part");
+                            std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_ok() && crate::media::save_video_preview(&key, &path)
+                        }
+                        None => crate::media::save_preview(&key, &bytes),
+                    };
+                    if tokio::task::spawn_blocking(save).await.unwrap_or(false) {
                         wake();
                     }
                 }
-                Err(e) => log::warn!("photo preview: {}", err_chain(&e)),
+                Err(e) => log::warn!("media preview: {}", err_chain(&e)),
             }
         });
     }
@@ -881,7 +961,7 @@ impl Conn {
         self.rt.spawn(async move {
             let r: Result<(), String> = async {
                 let _ = std::fs::write(crate::audio::cache_path(&id), &voice.ogg);
-                let up = client.upload(voice.ogg, MediaType::Audio, UploadOptions::new()).await.map_err(|e| e.to_string())?;
+                let up = upload(&client, voice.ogg, MediaType::Audio).await?;
                 let mut a = wa::message::AudioMessage::default();
                 a.url = Some(up.url);
                 a.direct_path = Some(up.direct_path);
@@ -914,24 +994,29 @@ impl Conn {
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         self.rt.spawn(async move {
-            let Ok(j) = jid.parse::<Jid>() else { return };
-            let target = if j.is_group() { ProfilePictureTarget::Group(&j) } else { ProfilePictureTarget::Contact(&j) };
-            let found = client
-                .pictures()
-                .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Preview))
-                .await
-                .ok()
-                .and_then(|l| l.into_found());
-            let bytes = match found {
-                Some(p) => tokio::task::spawn_blocking(move || {
-                    let mut r = ureq::get(&p.url).call().ok()?;
-                    r.body_mut().with_config().limit(4 << 20).read_to_vec().ok()
-                })
-                .await
-                .ok()
-                .flatten(),
-                None => None,
-            };
+            let mut bytes = Err(());
+            if let Ok(j) = jid.parse::<Jid>() {
+                // the full picture; the preview is 96 pixels wide and heavily compressed
+                for size in [ProfilePictureType::Full, ProfilePictureType::Preview] {
+                    let target = if j.is_group() { ProfilePictureTarget::Group(&j) } else { ProfilePictureTarget::Contact(&j) };
+                    bytes = match client.pictures().lookup(ProfilePictureRequest::new(target, size)).await.map(|l| l.into_found()) {
+                        Ok(Some(p)) => tokio::task::spawn_blocking(move || {
+                            let mut r = ureq::get(&p.url).call().ok()?;
+                            r.body_mut().with_config().limit(4 << 20).read_to_vec().ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(Some)
+                        .ok_or(()),
+                        Ok(None) => Ok(None),
+                        Err(_) => Err(()),
+                    };
+                    if bytes.is_ok() {
+                        break;
+                    }
+                }
+            }
             let _ = tx.send(Net::Avatar { jid, bytes });
             wake();
         });
@@ -1372,7 +1457,8 @@ fn convert_history(h: &wa::HistorySync) -> History {
             let mut poll_choices = vec![];
             let item = match item {
                 Item::New(mut m) => {
-                    m.status = if from_me { status_of(w.status) } else { Status::Read };
+                    // the phone keeps who got and read it in the receipts, not always in `status`
+                    m.status = if from_me { status_of(w.status).max(receipts_status(&w.user_receipt).unwrap_or(Status::Sent)) } else { Status::Read };
                     m.starred = w.starred.unwrap_or(false);
                     for pu in &w.poll_updates {
                         let (Some(k), Some(v)) = (pu.poll_update_message_key.as_option(), pu.vote.as_option()) else { continue };
@@ -1403,6 +1489,10 @@ fn convert_history(h: &wa::HistorySync) -> History {
             out.items.extend(poll_choices.into_iter().map(|c| (id.clone(), c)));
         }
     }
+    // HD copies after everything else, so the photo or video they belong to is there
+    let (hd, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut out.items).into_iter().partition(|(_, i)| matches!(i, Item::Hd { .. }));
+    out.items = rest;
+    out.items.extend(hd);
     out
 }
 
@@ -1571,8 +1661,28 @@ fn encode_base(m: &wa::Message) -> Vec<u8> {
     m.encode_to_vec()
 }
 
+/// What a message is an addition to, if anything: (how, the first message's id).
+fn association(msg: &wa::Message) -> Option<(wa::message_association::AssociationType, String)> {
+    let inner = msg.associated_child_message.as_option().and_then(|f| f.message.as_option());
+    [Some(msg), Some(msg.get_base_message()), inner].into_iter().flatten().find_map(|m| {
+        let a = m.message_context_info.as_option()?.message_association.as_option()?;
+        Some((a.association_type?, a.parent_message_key.as_option()?.id.clone()?))
+    })
+}
+
 /// Turns a decrypted message into something the store understands.
 pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, push_name: String, ts: i64) -> Option<Item> {
+    use wa::message_association::AssociationType as A;
+    let item = convert_plain(msg, id, from_me, sender, push_name, ts)?;
+    match (item, association(msg)) {
+        (Item::New(m), Some((A::HD_VIDEO_DUAL_UPLOAD | A::HD_IMAGE_DUAL_UPLOAD, target))) if m.media.is_some() => Some(Item::Hd { target, msg: Box::new(m) }),
+        // the same video again in a format not every PC can play; the first one stays
+        (Item::New(_), Some((A::HEVC_VIDEO_DUAL_UPLOAD, _))) => None,
+        (item, _) => Some(item),
+    }
+}
+
+fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, push_name: String, ts: i64) -> Option<Item> {
     let m = msg.get_base_message();
     if let Some(p) = m.protocol_message.as_option() {
         use wa::message::protocol_message::Type as T;
@@ -1868,12 +1978,74 @@ fn is_empty_content(m: &wa::Message) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_receipts_give_the_ticks() {
+        use super::{receipts_status, wa, Status};
+        let r = |rc: Option<i64>, rd: Option<i64>| {
+            let mut u = wa::UserReceipt::default();
+            u.receipt_timestamp = rc;
+            u.read_timestamp = rd;
+            u
+        };
+        assert_eq!(receipts_status(&[]), None);
+        assert_eq!(receipts_status(&[r(Some(1), None)]), Some(Status::Delivered));
+        assert_eq!(receipts_status(&[r(Some(1), Some(2))]), Some(Status::Read));
+        // a group: one has read it, one only got it
+        assert_eq!(receipts_status(&[r(Some(1), Some(2)), r(Some(1), None)]), Some(Status::Delivered));
+    }
+
+    #[test]
+    fn upload_errors_are_short() {
+        let e = "Upload failed 503 body=<!DOCTYPE html>\n<html lang=\"en\">\n<head><title>Error</title>";
+        assert_eq!(super::upload_status(e), Some(503));
+        assert_eq!(super::short_error(e), "Upload failed 503");
+        assert_eq!(super::upload_status("connection reset"), None);
+        assert_eq!(super::short_error(&"x".repeat(300)).chars().count(), 201);
+    }
+
     use super::*;
 
     fn text_of(m: &wa::Message) -> Option<(Kind, String)> {
         match convert(m, "X".into(), false, "a@s.whatsapp.net".into(), String::new(), 1) {
             Some(Item::New(m)) => Some((m.kind, m.text)),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn hd_copies_name_their_first_version() {
+        use wa::message_association::AssociationType as A;
+        let make = |kind: A, outside: bool| {
+            let mut key = wa::MessageKey::default();
+            key.id = Some("FIRST".into());
+            let mut a = wa::MessageAssociation::default();
+            a.association_type = Some(kind);
+            a.parent_message_key = MessageField::some(key);
+            let mut info = wa::MessageContextInfo::default();
+            info.message_association = MessageField::some(a);
+            let mut v = wa::message::VideoMessage::default();
+            v.width = Some(1280);
+            let mut inner = wa::Message::default();
+            inner.video_message = MessageField::some(v);
+            let mut m = wa::Message::default();
+            if outside {
+                m.message_context_info = MessageField::some(info);
+            } else {
+                inner.message_context_info = MessageField::some(info);
+            }
+            let mut f = wa::message::FutureProofMessage::default();
+            f.message = MessageField::some(inner);
+            m.associated_child_message = MessageField::some(f);
+            convert(&m, "X".into(), false, "a@s.whatsapp.net".into(), String::new(), 1)
+        };
+        for outside in [true, false] {
+            match make(A::HD_VIDEO_DUAL_UPLOAD, outside) {
+                Some(Item::Hd { target, msg }) => assert_eq!((target.as_str(), msg.media.unwrap().w), ("FIRST", 1280)),
+                _ => panic!("not an HD copy"),
+            }
+            assert!(make(A::HEVC_VIDEO_DUAL_UPLOAD, outside).is_none());
+            // photos of an album stay messages of their own
+            assert!(matches!(make(A::MEDIA_ALBUM, outside), Some(Item::New(_))));
         }
     }
 

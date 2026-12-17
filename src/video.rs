@@ -12,9 +12,20 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
 /// Longest side of a frame as shown; bigger videos are scaled down while decoding.
-const MAX_SIDE: u32 = 1280;
-/// Frames decoded ahead of the one on screen.
-const AHEAD: usize = 6;
+const MAX_SIDE: u32 = 1920;
+/// Frames decoded ahead of the one on screen (a 1080p frame is 8 MB).
+const AHEAD: usize = 4;
+
+/// The size a video is decoded at: its own, unless that's past [`MAX_SIDE`]. Even numbers,
+/// which the converter needs.
+fn decode_size(w: u32, h: u32) -> (u32, u32) {
+    let long = w.max(h).max(1);
+    if long <= MAX_SIDE {
+        return (w, h);
+    }
+    let k = |v: u32| (((v as u64 * MAX_SIDE as u64 + long as u64 / 2) / long as u64) as u32 & !1).max(2);
+    (k(w), k(h))
+}
 
 struct Frame {
     generation: u32,
@@ -280,8 +291,7 @@ unsafe fn run(path: &Path, info: &Sender<Result<(u32, u32, f32), String>>, frame
         let rotation = native.GetUINT32(&MF_MT_VIDEO_ROTATION).unwrap_or(0);
         let packed = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let (nw, nh) = ((packed >> 32) as u32, packed as u32);
-        let k = nw.max(nh).div_ceil(MAX_SIDE).max(1);
-        let (ow, oh) = ((nw / k) & !1, (nh / k) & !1);
+        let (ow, oh) = decode_size(nw, nh);
         let want = MFCreateMediaType()?;
         want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -372,6 +382,14 @@ fn to_image(data: &[u8], w: u32, h: u32, stride: i32, rotation: u32) -> ColorIma
     };
     let (ow, oh) = if rotation == 90 || rotation == 270 { (h, w) } else { (w, h) };
     let mut out = Vec::with_capacity(ow * oh);
+    if !matches!(rotation, 90 | 180 | 270) && pitch * h <= data.len() {
+        // the usual case, a whole row at a time (1080p has to keep up)
+        for y in 0..h {
+            let row = if stride < 0 { h - 1 - y } else { y };
+            out.extend(data[row * pitch..][..w * 4].chunks_exact(4).map(|b| egui::Color32::from_rgb(b[2], b[1], b[0])));
+        }
+        return ColorImage::new([ow, oh], out);
+    }
     for y in 0..oh {
         for x in 0..ow {
             out.push(match rotation {
@@ -384,4 +402,49 @@ fn to_image(data: &[u8], w: u32, h: u32, stride: i32, rotation: u32) -> ColorIma
         }
     }
     ColorImage::new([ow, oh], out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn videos_keep_their_resolution() {
+        assert_eq!(decode_size(1920, 1080), (1920, 1080));
+        assert_eq!(decode_size(1080, 1920), (1080, 1920));
+        assert_eq!(decode_size(478, 850), (478, 850));
+        assert_eq!(decode_size(3840, 2160), (1920, 1080));
+        assert_eq!(decode_size(2560, 1440), (1920, 1080));
+    }
+
+    #[test]
+    fn frames_convert_either_way_up() {
+        // 2x2, BGRX, with the rows padded to 12 bytes
+        let px = |v: u8| [v, 0, 255 - v, 0];
+        let mut d = vec![];
+        for r in [[1, 2], [3, 4]] {
+            d.extend(px(r[0]));
+            d.extend(px(r[1]));
+            d.extend([9; 4]);
+        }
+        let blue = |i: &ColorImage| i.pixels().iter().map(|p| p.b()).collect::<Vec<_>>();
+        assert_eq!(blue(&to_image(&d, 2, 2, 12, 0)), [1, 2, 3, 4]);
+        assert_eq!(blue(&to_image(&d, 2, 2, -12, 0)), [3, 4, 1, 2]);
+        assert_eq!(blue(&to_image(&d, 2, 2, 12, 180)), [4, 3, 2, 1]);
+    }
+
+    /// A real file: `WRS_VIDEO=a.mp4 cargo test real_playback -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_playback() {
+        let v = Video::open(Path::new(&std::env::var("WRS_VIDEO").unwrap()), false).unwrap();
+        let start = Instant::now();
+        let mut n = 0;
+        while let Ok(f) = v.frames.recv() {
+            let Some(img) = f.img else { break };
+            assert_eq!(img.size(), [v.w as usize, v.h as usize]);
+            n += 1;
+        }
+        println!("{}x{}, {:.1} s: {n} frames in {:.2} s", v.w, v.h, v.duration, start.elapsed().as_secs_f32());
+    }
 }

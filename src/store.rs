@@ -84,6 +84,9 @@ pub struct Media {
     /// Voice messages: loudness bars (0-100) as the sender's phone measured them.
     #[serde(default, with = "b64", skip_serializing_if = "Vec::is_empty")]
     pub waveform: Vec<u8>,
+    /// The HD copy that followed a photo or video has taken the place of the first one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hd: bool,
     /// Where the downloaded file was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local: Option<PathBuf>,
@@ -277,6 +280,20 @@ impl Chat {
         self.messages.iter().rposition(|m| m.id == id)
     }
 
+    /// Puts the HD copy of a photo or video in place of the first, smaller one. Returns false
+    /// if the first one isn't here.
+    pub fn set_hd(&mut self, target: &str, child: &Msg) -> bool {
+        let Some(i) = self.find(target) else { return false };
+        if let (Some(old), Some(new)) = (self.messages[i].media.as_mut(), child.media.as_ref()) {
+            let (local, name) = (old.local.take(), std::mem::take(&mut old.file_name));
+            let thumb = if new.thumb.is_empty() { std::mem::take(&mut old.thumb) } else { new.thumb.clone() };
+            *old = Media { local, file_name: name, thumb, hd: true, ..new.clone() };
+        }
+        // it may have been stored as a message of its own before
+        self.messages.retain(|m| m.id != child.id);
+        true
+    }
+
     /// Inserts or replaces a message, keeping time order. Returns true if it was new.
     /// Removes a message here only ("Delete for me"); true if it was here.
     pub fn delete_for_me(&mut self, id: &str) -> bool {
@@ -305,11 +322,15 @@ impl Chat {
             let status = old.status.max(m.status);
             let reactions = std::mem::take(&mut old.reactions);
             let local = old.media.as_mut().and_then(|x| x.local.take());
+            let hd = old.media.take().filter(|x| x.hd);
             let (edited, revoked, text) = (old.edited, old.revoked, std::mem::take(&mut old.text));
             *old = m;
             old.status = status;
             if old.reactions.is_empty() {
                 old.reactions = reactions;
+            }
+            if hd.is_some() && old.media.is_some() {
+                old.media = hd;
             }
             if let (Some(md), Some(l)) = (old.media.as_mut(), local) {
                 md.local = Some(l);
@@ -662,6 +683,22 @@ mod tests {
         assert!(!c.upsert(again));
         assert_eq!(c.messages[1].status, Status::Read);
         assert_eq!(c.messages[1].reactions.len(), 1);
+    }
+
+    #[test]
+    fn hd_copy_replaces_the_first() {
+        let video = |id: &str, ts, w| Msg { kind: Kind::Video, media: Some(Media { w, file_name: format!("{id}.mp4"), ..Default::default() }), ..msg(id, ts) };
+        let mut c = Chat::default();
+        let hd = video("hd", 12, 1280);
+        assert!(!c.set_hd("sd", &hd));
+        c.upsert(video("sd", 10, 624));
+        c.upsert(hd.clone());
+        assert!(c.set_hd("sd", &hd));
+        assert_eq!(c.messages.len(), 1);
+        // history bringing the first one again doesn't undo it
+        c.upsert(video("sd", 10, 624));
+        let md = c.messages[0].media.as_ref().unwrap();
+        assert_eq!((md.w, md.file_name.as_str()), (1280, "sd.mp4"));
     }
 
     #[test]

@@ -4,16 +4,24 @@
 //! plain point-sampled triangle filler with premultiplied-alpha blending gives the same result
 //! as the GPU renderer. Rendering on the CPU means no OpenGL/DirectX driver is ever loaded,
 //! which is where most of the memory of a typical GPU-backed UI goes.
+//!
+//! Pictures are scaled, so they get what a GPU does: bilinear filtering, from half-size copies
+//! (mipmaps) when shrunk. Text isn't: its glyphs are drawn pixel for pixel.
 
 use egui::epaint::{ClippedPrimitive, ImageDelta, Mesh, Primitive, Vertex};
 use egui::{ImageData, TextureId};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub struct Texture {
     w: usize,
     h: usize,
     /// premultiplied sRGBA
     px: Vec<[u8; 4]>,
+    /// Scale smoothly (pictures), or take the nearest pixel (text, QR codes).
+    smooth: bool,
+    /// The texture at half the size, made when it's first drawn that small.
+    half: OnceLock<Option<Box<Texture>>>,
 }
 
 #[derive(Default)]
@@ -28,10 +36,13 @@ impl Textures {
         let src = img.pixels().iter().map(|c| c.to_array());
         match delta.pos {
             None => {
-                self.map.insert(id, Texture { w, h, px: src.collect() });
+                // (texture 0 is the font atlas)
+                let smooth = id != TextureId::default() && delta.options.magnification == egui::TextureFilter::Linear;
+                self.map.insert(id, Texture { w, h, px: src.collect(), smooth, half: OnceLock::new() });
             }
             Some([x0, y0]) => {
                 let Some(t) = self.map.get_mut(&id) else { return };
+                t.half = OnceLock::new();
                 let src: Vec<[u8; 4]> = src.collect();
                 for y in 0..h {
                     let dy = y0 + y;
@@ -88,6 +99,71 @@ impl Texture {
         let y = ((v * self.h as f32) as isize).clamp(0, self.h as isize - 1) as usize;
         self.px[y * self.w + x]
     }
+
+    /// Blends the four pixels around a point.
+    #[inline(always)]
+    fn sample_smooth(&self, u: f32, v: f32) -> [u8; 4] {
+        // in 1/256ths of a pixel
+        let x = ((u * self.w as f32 - 0.5) * 256.0).clamp(0.0, (self.w - 1) as f32 * 256.0) as usize;
+        let y = ((v * self.h as f32 - 0.5) * 256.0).clamp(0.0, (self.h - 1) as f32 * 256.0) as usize;
+        let (x0, y0, fx, fy) = (x >> 8, y >> 8, (x & 255) as u32, (y & 255) as u32);
+        let x1 = (x0 + 1).min(self.w - 1);
+        let (r0, r1) = (y0 * self.w, (y0 + 1).min(self.h - 1) * self.w);
+        let (p, q, r, s) = (self.px[r0 + x0], self.px[r0 + x1], self.px[r1 + x0], self.px[r1 + x1]);
+        let (a, b, c, d) = ((256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy);
+        std::array::from_fn(|i| ((p[i] as u32 * a + q[i] as u32 * b + r[i] as u32 * c + s[i] as u32 * d + 32768) >> 16) as u8)
+    }
+
+    fn half(&self) -> Option<&Texture> {
+        self.half
+            .get_or_init(|| {
+                if self.w < 2 || self.h < 2 {
+                    return None;
+                }
+                let (w, h) = (self.w / 2, self.h / 2);
+                let mut px = Vec::with_capacity(w * h);
+                for y in 0..h {
+                    let top = &self.px[2 * y * self.w..][..2 * w];
+                    let bottom = &self.px[(2 * y + 1) * self.w..][..2 * w];
+                    px.extend(top.chunks_exact(2).zip(bottom.chunks_exact(2)).map(|(t, b)| -> [u8; 4] {
+                        std::array::from_fn(|i| ((t[0][i] as u32 + t[1][i] as u32 + b[0][i] as u32 + b[1][i] as u32 + 2) >> 2) as u8)
+                    }));
+                }
+                Some(Box::new(Texture { w, h, px, smooth: true, half: OnceLock::new() }))
+            })
+            .as_deref()
+    }
+
+    /// The copy to draw `mesh` from, and whether to blend its pixels.
+    fn level(&self, mesh: &Mesh, ppp: f32) -> (&Texture, bool) {
+        if !self.smooth {
+            return (self, false);
+        }
+        // texture pixels per screen pixel, from the biggest triangle (slivers are imprecise)
+        let (mut biggest, mut sx, mut sy) = (0.0f32, 1.0f32, 1.0f32);
+        for tri in mesh.indices.chunks_exact(3) {
+            let [Some(a), Some(b), Some(c)] = [0, 1, 2].map(|k| mesh.vertices.get(tri[k] as usize)) else { continue };
+            let (p, q) = (b.pos - a.pos, c.pos - a.pos);
+            let area = p.x * q.y - p.y * q.x;
+            if area.abs() > biggest && !(a.uv == b.uv && b.uv == c.uv) {
+                biggest = area.abs();
+                let (s, t) = (b.uv - a.uv, c.uv - a.uv);
+                // how fast u and v change along x and y on screen
+                let along = |s: f32, t: f32| (((s * q.y - t * p.y) / area).powi(2) + ((t * p.x - s * q.x) / area).powi(2)).sqrt() / ppp;
+                (sx, sy) = (along(s.x, t.x) * self.w as f32, along(s.y, t.y) * self.h as f32);
+            }
+        }
+        if (sx - 1.0).abs() * (self.w as f32) < 1.0 && (sy - 1.0).abs() * (self.h as f32) < 1.0 {
+            return (self, false); // shown at its own size
+        }
+        let (mut t, mut s) = (self, sx.max(sy));
+        while s >= 2.0 {
+            let Some(h) = t.half() else { break };
+            t = h;
+            s /= 2.0;
+        }
+        (t, true)
+    }
 }
 
 #[inline(always)]
@@ -112,7 +188,27 @@ pub fn paint(target: &mut Target, textures: &Textures, prims: &[ClippedPrimitive
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
             continue;
         }
-        draw_mesh(target, tex, mesh, ppp, clip);
+        let (tex, smooth) = tex.level(mesh, ppp);
+        // blending a big picture (a playing video) takes a while: share the rows between cores
+        let b = mesh.calc_bounds();
+        let y0 = ((b.min.y * ppp).floor().max(clip[1] as f32) as usize).min(clip[3]);
+        let y1 = ((b.max.y * ppp).ceil().max(0.0) as usize).clamp(y0, clip[3]);
+        let width = (b.width() * ppp).min((clip[2] - clip[0]) as f32) as usize;
+        let rows = y1 - y0;
+        if smooth && width * rows > 150_000 {
+            let n = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 6);
+            let band = rows.div_ceil(n);
+            let w = target.w;
+            std::thread::scope(|sc| {
+                for (k, buf) in target.buf[y0 * w..y1 * w].chunks_mut(band * w).enumerate() {
+                    let top = y0 + k * band;
+                    let clip = [clip[0], top, clip[2], top + buf.len() / w];
+                    sc.spawn(move || draw_mesh(buf, w, top, tex, smooth, mesh, ppp, clip));
+                }
+            });
+        } else {
+            draw_mesh(target.buf, target.w, 0, tex, smooth, mesh, ppp, clip);
+        }
     }
 }
 
@@ -143,7 +239,9 @@ fn owns_edge(a: &V, b: &V) -> bool {
     a.y > b.y || (a.y == b.y && a.x < b.x)
 }
 
-fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize; 4]) {
+/// Draws onto `buf`, whole rows of a `w` pixels wide screen starting at row `top`.
+#[allow(clippy::too_many_arguments)]
+fn draw_mesh(buf: &mut [u32], w: usize, top: usize, tex: &Texture, smooth: bool, mesh: &Mesh, ppp: f32, clip: [usize; 4]) {
     for tri in mesh.indices.chunks_exact(3) {
         let (Some(a), Some(b), Some(c)) = (
             mesh.vertices.get(tri[0] as usize),
@@ -225,7 +323,7 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
             }
             let x0 = lo.floor().max(0.0) as usize + minx;
             let x1 = (hi.ceil().max(0.0) as usize + minx).min(maxx);
-            let row = y * t.w;
+            let row = (y - top) * w;
             let weights = |x: usize| {
                 let px = (x - minx) as f32 + 0.5;
                 (
@@ -243,7 +341,7 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
             let Some(first) = (x0..x1).find(|&x| inside(x)) else { continue };
             let last = (first..x1).rev().find(|&x| inside(x)).unwrap_or(first);
             if let Some(s) = solid_px {
-                let span = &mut t.buf[row + first..=row + last];
+                let span = &mut buf[row + first..=row + last];
                 if s[3] == 255 {
                     span.fill((s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32);
                 } else {
@@ -266,10 +364,11 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
                         let v = a.v + (b.v - a.v) * l1 + (c.v - a.v) * l2;
                         let ch = |i: usize| (a.c[i] + (b.c[i] - a.c[i]) * l1 + (c.c[i] - a.c[i]) * l2 + 0.5).clamp(0.0, 255.0) as u8;
                         let col = [ch(0), ch(1), ch(2), ch(3)];
-                        modulate(tex.sample(u, v), col)
+                        let s = if smooth { tex.sample_smooth(u, v) } else { tex.sample(u, v) };
+                        if col == [255; 4] { s } else { modulate(s, col) }
                     }
                 };
-                let d = &mut t.buf[row + x];
+                let d = &mut buf[row + x];
                 *d = blend(*d, src);
             }
         }
@@ -307,6 +406,52 @@ mod tests {
             assert!(corner & 0xff < 120, "corner filled at {c:?}\n{s}");
         }
     }
+
+    fn picture(size: [usize; 2], px: Vec<Color32>, shown: f32) -> Vec<u32> {
+        let mut tex = Textures::default();
+        let id = TextureId::Managed(1);
+        tex.set(id, &ImageDelta::full(egui::ColorImage::new(size, px), egui::TextureOptions::LINEAR));
+        let mut mesh = Mesh::with_texture(id);
+        mesh.add_rect_with_uv(Rect::from_min_size(Pos2::ZERO, egui::vec2(shown, shown)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        let prims = vec![ClippedPrimitive { clip_rect: Rect::EVERYTHING, primitive: Primitive::Mesh(mesh) }];
+        let n = shown as usize;
+        let mut buf = vec![0u32; n * n];
+        paint(&mut Target { buf: &mut buf, w: n, h: n }, &tex, &prims, 1.0);
+        buf
+    }
+
+    /// Fine detail blends into its average when a picture is shrunk, it comes out smooth when
+    /// enlarged, and stays exact at its own size.
+    #[test]
+    fn pictures_scale_smoothly() {
+        let checks = |n: usize| (0..n * n).map(|i| if (i % n + i / n) % 2 == 0 { Color32::WHITE } else { Color32::BLACK }).collect::<Vec<_>>();
+        for shown in [64.0, 40.0, 16.0] {
+            for p in picture([128, 128], checks(128), shown) {
+                assert!((118..=138).contains(&(p & 0xff)), "{shown}: {p:x}");
+            }
+        }
+        assert!(picture([32, 32], checks(32), 32.0).iter().all(|p| [0, 0xffffff].contains(p)));
+        // big enough to be shared between cores: the same picture, without seams
+        let wide = picture([600, 600], (0..360_000).map(|i| Color32::from_gray((i / 600 / 3) as u8)).collect(), 500.0);
+        assert!((0..500).all(|y| (0..500).all(|x| ((wide[y * 500 + x] & 0xff) as f32 - y as f32 * 0.4).abs() < 1.6)));
+        let big = picture([2, 1], vec![Color32::BLACK, Color32::WHITE], 40.0);
+        assert!(big[..40].windows(2).all(|w| w[1] >= w[0] && (w[1] & 0xff) - (w[0] & 0xff) < 20), "{:x?}", &big[..40]);
+    }
+
+    /// How long a full-window 1080p picture takes (a new one each time, like a video).
+    #[test]
+    #[ignore = "timing"]
+    fn picture_speed() {
+        let px = vec![Color32::from_rgb(90, 120, 200); 1920 * 1080];
+        for shown in [400.0, 900.0, 1400.0] {
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                picture([1920, 1080], px.clone(), shown);
+            }
+            println!("{shown}: {:?} a frame", t.elapsed() / 10);
+        }
+    }
+
     /// A glyph-sized quad far from the window origin, on a wide atlas (like text at 150%
     /// scaling): every pixel must come from its own atlas cell, not a neighbor's.
     #[test]

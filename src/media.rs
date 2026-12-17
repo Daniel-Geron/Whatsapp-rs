@@ -209,15 +209,24 @@ pub fn mp4_info(b: &[u8]) -> Option<VideoInfo> {
 /// A small JPEG of a video's first frame, from Windows' own thumbnailer (the one Explorer
 /// uses). None if Windows can't read the video.
 pub fn video_thumbnail(path: &std::path::Path) -> Option<Vec<u8>> {
+    video_frame(path, 320, 70)
+}
+
+fn video_frame(path: &std::path::Path, side: u32, quality: u8) -> Option<Vec<u8>> {
     let path = path.to_path_buf();
     // the shell wants a single-threaded COM apartment, so a thread of its own
-    let (w, h, bgra) = std::thread::spawn(move || crate::sys::shell_thumbnail(&path, 320)).join().ok()??;
+    let (w, h, bgra) = std::thread::spawn(move || crate::sys::shell_thumbnail(&path, side as i32)).join().ok()??;
     let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
-    let img = image::RgbImage::from_raw(w, h, rgb)?;
-    let img = image::DynamicImage::ImageRgb8(img).thumbnail(320, 320).to_rgb8();
+    let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(w, h, rgb)?);
+    let img = if w > side || h > side { img.thumbnail(side, side) } else { img };
     let mut out = vec![];
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70).encode_image(&img).ok()?;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&img.to_rgb8()).ok()?;
     Some(out)
+}
+
+/// Saves a sharp frame of a video on this PC for its bubble, like [`save_preview`].
+pub fn save_video_preview(key: &str, path: &std::path::Path) -> bool {
+    video_frame(path, 800, 88).is_some_and(|jpg| write_preview(key, &jpg))
 }
 
 /// Where a received photo, video or file is kept once opened in the app, so it opens again
@@ -323,9 +332,13 @@ pub fn save_preview(key: &str, bytes: &[u8]) -> bool {
     if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88).encode_image(&img.to_rgb8()).is_err() {
         return false;
     }
+    write_preview(key, &out)
+}
+
+fn write_preview(key: &str, jpg: &[u8]) -> bool {
     let path = preview_path(key);
     let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+    std::fs::write(&tmp, jpg).is_ok() && std::fs::rename(&tmp, &path).is_ok()
 }
 
 /// Where a sticker is cached: `%APPDATA%\whatsapp-rs\stickers\<sha256>.webp`.
@@ -515,6 +528,7 @@ mod tests {
             if let Some(t) = &thumb {
                 std::fs::write(format!("{p}.jpg"), t).unwrap();
             }
+            std::fs::write(format!("{p}.800.jpg"), super::video_frame(Path::new(p), 800, 88).unwrap()).unwrap();
             println!("{p}: {:?} thumbnail {:?} bytes", super::mp4_info(&b), thumb.map(|t| t.len()));
         }
     }
