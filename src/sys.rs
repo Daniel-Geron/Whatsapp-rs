@@ -127,10 +127,14 @@ fn set(key: &str, name: Option<&str>, value: &str) {
 /// Registers the notification identity (name + icon) and the `whatsapprs:` link that brings
 /// the window back when a notification is clicked.
 pub fn register_notifications() {
-    let icon = crate::store::data_dir().join("icon.png");
-    if !icon.exists() {
-        let (rgba, w, h) = crate::icon::rgba(128);
-        let _ = std::fs::write(&icon, crate::icon::png(&rgba, w, h));
+    // Windows caches toast icons by path, so a redesigned icon gets a new file name.
+    let dir = crate::store::data_dir();
+    let _ = std::fs::remove_file(dir.join("icon.png"));
+    let icon = dir.join("icon-v2.png");
+    let (rgba, w, h) = crate::icon::rgba(128);
+    let png = crate::icon::png(&rgba, w, h);
+    if std::fs::read(&icon).ok().as_deref() != Some(&png[..]) {
+        let _ = std::fs::write(&icon, png);
     }
     let key = format!(r"Software\Classes\AppUserModelId\{AUMID}");
     set(&key, Some("DisplayName"), TITLE);

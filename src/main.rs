@@ -11,6 +11,7 @@ mod icon;
 mod format;
 mod links;
 mod media;
+mod motion;
 mod net;
 mod raster;
 mod sounds;

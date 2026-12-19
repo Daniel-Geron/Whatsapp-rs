@@ -205,6 +205,9 @@ pub struct App {
     anim_playing: HashMap<String, (String, Instant, u64)>,
     /// Places that played their turn (they play again when hovered).
     anim_played: HashSet<String>,
+    /// Messages that arrived while their chat was open, for the slide-in: (chat, its newest
+    /// message id when last drawn, id → when it arrived).
+    born: (String, String, HashMap<String, f64>),
     viewer: Option<Viewer>,
     notices: Vec<(String, Instant)>,
     last_save: Instant,
@@ -563,6 +566,7 @@ impl App {
             anim_still: HashSet::new(),
             anim_playing: HashMap::new(),
             anim_played: HashSet::new(),
+            born: Default::default(),
             viewer: None,
             notices: vec![],
             last_save: Instant::now(),
@@ -2162,9 +2166,7 @@ impl App {
                     if !ui.is_rect_visible(r) {
                         continue; // not downloaded until scrolled into view
                     }
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 8.0, pal.selected);
-                    }
+                    hover_rect(ui, &resp, r, 8.0, pal.selected);
                     let place = format!("picker/{}", s.hash);
                     let frame = if resp.hovered() { self.sticker_anim(ui.ctx(), &place, &s.hash, true) } else { None };
                     match frame.or_else(|| self.sticker_tex(&s.hash, &s.proto)) {
@@ -2519,9 +2521,7 @@ impl App {
         // new chat
         let nb = Rect::from_center_size(pos2(head.right() - 74.0, head.center().y), vec2(38.0, 38.0));
         let nr = ui.interact(nb, Id::new("new-chat"), Sense::click());
-        if nr.hovered() {
-            ui.painter().circle_filled(nb.center(), 19.0, pal.hover);
-        }
+        hover_circle(ui, &nr, nb.center(), 19.0, pal.hover);
         ui.painter().text(nb.center(), Align2::CENTER_CENTER, icon::EDIT, font(16.0), pal.text);
         if nr.on_hover_text("New chat").clicked() {
             self.side = Side::NewChat;
@@ -2531,9 +2531,7 @@ impl App {
         if self.archived_view || self.hidden_view {
             let b = Rect::from_center_size(pos2(head.left() + 30.0, head.center().y), vec2(36.0, 36.0));
             let r = ui.interact(b, Id::new("arch-back"), Sense::click());
-            if r.hovered() {
-                ui.painter().circle_filled(b.center(), 18.0, pal.hover);
-            }
+            hover_circle(ui, &r, b.center(), 18.0, pal.hover);
             ui.painter().text(b.center(), Align2::CENTER_CENTER, icon::BACK, font(16.0), pal.text);
             if r.clicked() {
                 self.archived_view = false;
@@ -2546,9 +2544,7 @@ impl App {
         // menu
         let mb = Rect::from_center_size(pos2(head.right() - 30.0, head.center().y), vec2(38.0, 38.0));
         let mr = ui.interact(mb, Id::new("main-menu"), Sense::click());
-        if mr.hovered() {
-            ui.painter().circle_filled(mb.center(), 19.0, pal.hover);
-        }
+        hover_circle(ui, &mr, mb.center(), 19.0, pal.hover);
         ui.painter().text(mb.center(), Align2::CENTER_CENTER, icon::MORE, font(16.0), pal.text);
         if self.demo && ui.ctx().cumulative_frame_nr() == 2 && std::env::args().any(|a| a == "--menu") {
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&mr));
@@ -2687,11 +2683,10 @@ impl App {
                 let cr = Rect::from_min_size(pos2(x, y), vec2(g.size().x + 26.0, 32.0));
                 let resp = ui.interact(cr, Id::new(("chip", label)), Sense::click());
                 let on = self.filter == f;
-                let (bg, fg) = if on {
-                    (if pal.dark { theme::hex(0x0a332c) } else { theme::hex(0xd9fdd3) }, if pal.dark { theme::hex(0x25d366) } else { theme::hex(0x008069) })
-                } else {
-                    (if resp.hovered() { pal.selected } else { pal.field }, pal.dim)
-                };
+                let ton = ease(ui.ctx().animate_bool_with_time(Id::new(("chip-on", label)), on, anim_secs(0.16)));
+                let (on_bg, on_fg) = (if pal.dark { theme::hex(0x0a332c) } else { theme::hex(0xd9fdd3) }, if pal.dark { theme::hex(0x25d366) } else { theme::hex(0x008069) });
+                let off_bg = pal.field.lerp_to_gamma(pal.selected, hov(ui, &resp));
+                let (bg, fg) = (off_bg.lerp_to_gamma(on_bg, ton), pal.dim.lerp_to_gamma(on_fg, ton));
                 ui.painter().rect_filled(cr, 16.0, bg);
                 ui.painter().text(cr.center(), Align2::CENTER_CENTER, label, font(14.0), fg);
                 if resp.clicked() {
@@ -2724,9 +2719,7 @@ impl App {
         if !self.archived_view && !self.hidden_view && self.search.is_empty() && archived_count > 0 {
             let r = Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), 48.0));
             let resp = ui.interact(r, Id::new("archived-row"), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r.shrink2(vec2(8.0, 0.0)), 8.0, pal.hover);
-            }
+            hover_rect(ui, &resp, r.shrink2(vec2(8.0, 0.0)), 8.0, pal.hover);
             ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::CENTER_CENTER, icon::ARCHIVE, font(17.0), pal.accent);
             ui.painter().text(pos2(r.left() + 82.0, r.center().y), Align2::LEFT_CENTER, "Archived", font(16.0), pal.text);
             let unread = self.store.chats.values().filter(|c| c.archived && !c.hidden && (c.unread > 0 || c.marked_unread) && !c.muted(now())).count();
@@ -2759,8 +2752,33 @@ impl App {
         }
         let row_h = 72.0;
         egui::ScrollArea::vertical().id_salt("chatlist").auto_shrink([false, false]).show_rows(&mut child, row_h, ids.len(), |ui, range| {
-            for id in &ids[range] {
-                self.chat_row(ui, id, row_h, actions);
+            let first = range.start;
+            let layer = ui.layer_id();
+            let mut rising = vec![];
+            for (i, id) in ids[range].iter().enumerate() {
+                // When the order changes (a new message lifts a chat to the top), rows that
+                // moved a little slide to their new place; ones that jumped far fade in there.
+                let (dy, alpha) = row_motion(ui.ctx(), Id::new(("row-pos", id)), first + i, row_h);
+                let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                if dy != 0.0 {
+                    // solid while it moves, so rows passing each other don't mix their text
+                    ui.painter().rect_filled(Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_h)), 0.0, pal.panel);
+                }
+                ui.scope(|ui| {
+                    ui.multiply_opacity(alpha);
+                    self.chat_row(ui, id, row_h, actions);
+                });
+                if dy != 0.0 {
+                    let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+                    shift_shapes(ui.ctx(), layer, from, to, vec2(0.0, dy));
+                    if dy > 0.0 {
+                        rising.push((from, to));
+                    }
+                }
+            }
+            // a chat moving up passes over the ones making way for it
+            for (from, to) in rising.into_iter().rev() {
+                raise_shapes(ui.ctx(), layer, from, to);
             }
         });
     }
@@ -2858,9 +2876,7 @@ impl App {
             return;
         }
         let inner = r.shrink2(vec2(8.0, 0.0));
-        if resp.hovered() {
-            ui.painter().rect_filled(inner, 8.0, pal.hover);
-        }
+        hover_rect(ui, &resp, inner, 8.0, pal.hover);
         let av = Rect::from_center_size(pos2(inner.left() + 33.0, r.center().y), vec2(49.0, 49.0));
         let av_name = if self.store.contacts.contains_key(jid) { name.to_string() } else { crate::store::pretty_number(jid) };
         self.draw_avatar(ui, av, jid, &av_name);
@@ -2886,9 +2902,7 @@ impl App {
         let name = self.store.chat_name(c);
         let who = if m.from_me { "You: ".to_string() } else if c.is_group() { format!("{}: ", self.store.person_name(&m.sender).trim_start_matches("~ ")) } else { String::new() };
         let inner = r.shrink2(vec2(8.0, 0.0));
-        if resp.hovered() {
-            ui.painter().rect_filled(inner, 8.0, pal.hover);
-        }
+        hover_rect(ui, &resp, inner, 8.0, pal.hover);
         let av = Rect::from_center_size(pos2(inner.left() + 33.0, r.center().y), vec2(49.0, 49.0));
         self.draw_avatar(ui, av, chat, &name);
         let p = ui.painter();
@@ -2915,10 +2929,13 @@ impl App {
         let (r, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
         let selected = self.open.as_deref() == Some(id);
         let inner = r.shrink2(vec2(8.0, 0.0));
-        if selected {
-            ui.painter().rect_filled(inner, 8.0, pal.selected);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(inner, 8.0, pal.hover);
+        // hover and selection fade rather than snap (switching chats crossfades the two rows)
+        let sel_t = ease(ui.ctx().animate_bool_with_time(Id::new(("chat-sel", id)), selected, anim_secs(0.18)));
+        if sel_t < 1.0 {
+            hover_rect(ui, &resp, inner, 8.0, pal.hover);
+        }
+        if sel_t > 0.0 {
+            ui.painter().rect_filled(inner, 8.0, pal.selected.gamma_multiply(sel_t));
         }
         let Some(chat) = self.store.chats.get(id) else { return };
         let name = self.store.chat_name(chat);
@@ -2951,14 +2968,25 @@ impl App {
         // second line: icons on the right
         let mut rx = right;
         let y2 = r.top() + 47.0;
+        // the unread badge pops when it appears or its count changes
+        let badge_k = pop_on_change(ui.ctx(), Id::new(("badge", id)), if unread { unread_n as u64 + 1 } else { 0 });
         if unread {
             let label = if unread_n > 0 { unread_n.min(999).to_string() } else { String::new() };
             let g = p.layout_no_wrap(label, bold(12.0), pal.on_accent);
             let bw = (g.size().x + 10.0).max(20.0);
             let br = Rect::from_center_size(pos2(rx - bw / 2.0, y2), vec2(bw, 20.0));
             let col = if muted { pal.dim } else { theme::hex(0x25d366) };
-            p.rect_filled(br, 10.0, col);
-            p.galley(br.center() - g.size() / 2.0, g, pal.on_accent);
+            let k = badge_k;
+            if k < 1.0 {
+                let label = if unread_n > 0 { unread_n.min(999).to_string() } else { String::new() };
+                let gk = p.layout_no_wrap(label, bold(12.0 * k), pal.on_accent);
+                let bk = Rect::from_center_size(br.center(), br.size() * k);
+                p.rect_filled(bk, 10.0 * k, col);
+                p.galley(bk.center() - gk.size() / 2.0, gk, pal.on_accent);
+            } else {
+                p.rect_filled(br, 10.0, col);
+                p.galley(br.center() - g.size() / 2.0, g, pal.on_accent);
+            }
             rx = br.left() - 6.0;
         }
         if pinned {
@@ -3131,9 +3159,16 @@ impl App {
         ui.painter().rect_filled(msgs, 0.0, pal.chat_bg);
         self.draw_wallpaper(ui, msgs);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(msgs));
-        // a chat fades in when opened
-        child.multiply_opacity(appear(ui.ctx(), Id::new(("chat-in", &id)), 0.16));
+        // a chat fades in when opened, its messages rising a little into place
+        let t = appear(ui.ctx(), Id::new(("chat-in", &id)), 0.22);
+        child.multiply_opacity(t);
+        let layer = child.layer_id();
+        let from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
         self.messages(&mut child, &id, is_group, actions);
+        if t < 1.0 {
+            let to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+            shift_shapes(ui.ctx(), layer, from, to, vec2(0.0, 18.0 * (1.0 - t)));
+        }
         self.composer(ui, comp, &id, actions);
     }
 
@@ -3211,9 +3246,7 @@ impl App {
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), 64.0));
         let b = Rect::from_center_size(pos2(head.left() + 30.0, head.center().y), vec2(36.0, 36.0));
         let r = ui.interact(b, Id::new("side-back"), Sense::click());
-        if r.hovered() {
-            ui.painter().circle_filled(b.center(), 18.0, pal.hover);
-        }
+        hover_circle(ui, &r, b.center(), 18.0, pal.hover);
         ui.painter().text(b.center(), Align2::CENTER_CENTER, icon::BACK, font(16.0), pal.text);
         let title = if self.side == Side::NewChat { "New chat" } else { "Starred messages" };
         ui.painter().text(pos2(head.left() + 60.0, head.center().y), Align2::LEFT_CENTER, title, bold(19.0), pal.text);
@@ -3263,9 +3296,7 @@ impl App {
             if q.is_empty() {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::click());
                 let inner = r.shrink2(vec2(8.0, 0.0));
-                if resp.hovered() {
-                    ui.painter().rect_filled(inner, 8.0, pal.hover);
-                }
+                hover_rect(ui, &resp, inner, 8.0, pal.hover);
                 let c = pos2(inner.left() + 33.0, r.center().y);
                 ui.painter().circle_filled(c, 24.0, pal.accent);
                 ui.painter().text(c, Align2::CENTER_CENTER, icon::PEOPLE, font(19.0), if pal.dark { theme::hex(0x111b21) } else { Color32::WHITE });
@@ -3336,9 +3367,7 @@ impl App {
         ui.painter().rect_filled(head, 0.0, pal.header);
         let xb = Rect::from_center_size(pos2(head.left() + 28.0, head.center().y), vec2(36.0, 36.0));
         let xr = ui.interact(xb, Id::new("info-x"), Sense::click());
-        if xr.hovered() {
-            ui.painter().circle_filled(xb.center(), 18.0, pal.hover);
-        }
+        hover_circle(ui, &xr, xb.center(), 18.0, pal.hover);
         ui.painter().text(xb.center(), Align2::CENTER_CENTER, icon::CLOSE, font(14.0), pal.text);
         ui.painter().text(pos2(head.left() + 60.0, head.center().y), Align2::LEFT_CENTER, if is_group { "Group info" } else { "Contact info" }, font(16.0), pal.text);
         if xr.clicked() {
@@ -3457,9 +3486,7 @@ impl App {
                 for (m, admin) in members {
                     let is_me = self.store.is_me(&m);
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click());
-                    if resp.hovered() {
-                        ui.painter().rect_filled(r, 0.0, pal.hover);
-                    }
+                    hover_rect(ui, &resp, r, 0.0, pal.hover);
                     let mname = if is_me { "You".to_string() } else { self.store.person_name(&m).trim_start_matches("~ ").to_string() };
                     let av = Rect::from_center_size(pos2(r.left() + 44.0, r.center().y), vec2(40.0, 40.0));
                     self.draw_avatar(ui, av, &m, &mname);
@@ -3580,6 +3607,29 @@ impl App {
         }
         // where each message is in the content: (id, top, height)
         let mut ys: Vec<(String, f32, f32)> = Vec::new();
+        // A new message (up to 3 at once; more is a reload) first makes room, the chat sliding
+        // up, then fades in: RustCord's motion, measured from Discord's native client.
+        let now_t = ui.input(|i| i.time);
+        {
+            let list = &self.store.chats[id].messages;
+            let last = list.last().map(|m| m.id.clone()).unwrap_or_default();
+            if self.born.0 != id {
+                self.born = (id.to_string(), last, HashMap::new());
+            } else if self.born.1 != last {
+                let from = if self.born.1.is_empty() { (list.len() <= 3).then_some(0) } else { list.iter().rposition(|m| m.id == self.born.1).map(|i| i + 1) };
+                if let Some(from) = from.filter(|f| self.at_bottom && list.len() - f <= 3 && crate::motion::enabled()) {
+                    for m in &list[from..] {
+                        self.born.2.insert(m.id.clone(), now_t);
+                    }
+                }
+                self.born.1 = last;
+            }
+            self.born.2.retain(|_, t| now_t - *t < anim_secs(0.6) as f64);
+        }
+        let mut shift = 0.0;
+        let layer = ui.layer_id();
+        let shapes_from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+        let mut shapes_to = shapes_from;
         let highlight = self.highlight.clone().filter(|(_, t)| t.elapsed() < Duration::from_millis(1800));
         let out = sa.show(ui, |ui| {
             let top = ui.cursor().top();
@@ -3637,12 +3687,38 @@ impl App {
                 }
                 let hl = highlight.as_ref().is_some_and(|(h, _)| *h == m.id);
                 let y = ui.cursor().top() - top;
-                self.bubble(ui, id, &m, is_group, first, maxw, hl, actions);
-                ys.push((m.id.clone(), y, ui.cursor().top() - top - y));
+                // (room made, opacity) while it arrives
+                let born = self.born.2.get(&m.id).and_then(|t| {
+                    use crate::motion::Spring;
+                    let t = (now_t - t) as f32 / anim_secs(1.0);
+                    let (room, made) = Spring::SLIDE.progress(t);
+                    let (alpha, shown) = Spring::FADE.progress(t - 0.1);
+                    (!(made && shown)).then_some((room, alpha))
+                });
+                if let Some((_, alpha)) = born {
+                    ui.scope(|ui| {
+                        ui.multiply_opacity(alpha);
+                        self.bubble(ui, id, &m, is_group, first, maxw, hl, actions);
+                    });
+                } else {
+                    self.bubble(ui, id, &m, is_group, first, maxw, hl, actions);
+                }
+                let mh = ui.cursor().top() - top - y;
+                if let Some((room, _)) = born {
+                    shift += (1.0 - room) * (mh + if first { 8.0 } else { 2.0 });
+                }
+                ys.push((m.id.clone(), y, mh));
                 ui.add_space(2.0);
             }
             ui.add_space(12.0);
+            shapes_to = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
         });
+        if shift > 0.5 {
+            shift_shapes(ui.ctx(), layer, shapes_from, shapes_to, vec2(0.0, shift));
+            ui.ctx().request_repaint();
+        } else if !self.born.2.is_empty() {
+            ui.ctx().request_repaint();
+        }
         // "scroll to bottom" button
         let at_bottom = out.state.offset().y + out.inner_rect.height() >= out.content_size.y - 40.0;
         // The scroll position was computed from last frame's height. If the content grew or
@@ -3690,16 +3766,23 @@ impl App {
         self.anchor = ys.iter().find(|(_, y, mh)| y + mh > shown_at).map(|(m, y, _)| (id.to_string(), m.clone(), *y));
         let at_bottom = if fix.is_some() { shown_at + view_h >= h - 40.0 } else { at_bottom };
         self.at_bottom = at_bottom;
-        if !at_bottom {
-            let c = pos2(out.inner_rect.right() - 36.0, out.inner_rect.bottom() - 30.0);
+        // the jump-to-bottom button pops up from below and sinks away again
+        let tb = ui.ctx().animate_bool_with_time(Id::new(("to-bottom-anim", id)), !at_bottom, anim_secs(0.2));
+        if tb > 0.0 {
+            let k = if at_bottom { ease(tb) } else { ease_back(tb) };
+            let c = pos2(out.inner_rect.right() - 36.0, out.inner_rect.bottom() - 30.0 + 16.0 * (1.0 - ease(tb)));
             let r = Rect::from_center_size(c, vec2(42.0, 42.0));
-            let resp = ui.interact(r, Id::new("to-bottom"), Sense::click());
-            ui.painter().circle_filled(c, 21.0, if pal.dark { theme::hex(0x202c33) } else { Color32::WHITE });
-            ui.painter().text(c, Align2::CENTER_CENTER, icon::DOWN, font(15.0), pal.dim);
-            if resp.clicked() {
+            let resp = ui.interact(r, Id::new("to-bottom"), if at_bottom { Sense::hover() } else { Sense::click() });
+            let base = if pal.dark { theme::hex(0x202c33) } else { Color32::WHITE };
+            let col = base.lerp_to_gamma(if pal.dark { theme::hex(0x2a3942) } else { theme::hex(0xf0f2f5) }, hov(ui, &resp));
+            ui.painter().circle_filled(c + vec2(0.0, 1.5), 21.0 * k, Color32::from_black_alpha((40.0 * ease(tb)) as u8));
+            ui.painter().circle_filled(c, 21.0 * k, col.gamma_multiply(ease(tb)));
+            ui.painter().text(c, Align2::CENTER_CENTER, icon::DOWN, font((15.0 * k).max(1.0)), pal.dim.gamma_multiply(ease(tb)));
+            if resp.clicked() && !at_bottom {
                 self.stick_bottom = true;
             }
-        } else if self.focused {
+        }
+        if at_bottom && self.focused {
             // reading the bottom of the chat counts as having read it
             if self.store.chats.get(id).is_some_and(|c| c.unread > 0) {
                 self.mark_open_read();
@@ -3872,6 +3955,8 @@ impl App {
         }
         let size = vec2(content_w + pad.x * 2.0, h + pad.y * 2.0);
         let reactions = if revoked { vec![] } else { group_reactions(&m.reactions) };
+        // the reaction pill pops when a reaction comes in or changes
+        let react_k = pop_on_change(ui.ctx(), Id::new(("reacts-pop", chat, &m.id)), egui::util::hash(&reactions));
         let react_h = if reactions.is_empty() { 0.0 } else { 22.0 };
 
         // ---- place
@@ -4140,7 +4225,16 @@ impl App {
             let tw = tg.size().x;
             let col = tg.job.sections.first().map_or(mc, |s| s.format.color);
             let col = if on_picture && m.status < Status::Read { Color32::WHITE } else { col };
-            p.galley(pos2(mx - tw, meta_y - tg.size().y + 1.0), tg, col);
+            let at = pos2(mx - tw, meta_y - tg.size().y + 1.0);
+            // a tick pops when the message is delivered or read
+            let k = pop_on_change(ui.ctx(), Id::new(("tick", chat, &m.id)), m.status as u64);
+            if k < 1.0 {
+                let c = at + tg.size() / 2.0;
+                let gk = p.layout_no_wrap(tg.text().to_string(), font(13.0 * k), col);
+                p.galley(c - gk.size() / 2.0, gk, col);
+            } else {
+                p.galley(at, tg, col);
+            }
             mx -= tw + 3.0;
         }
         let mw = meta_g.size().x;
@@ -4162,9 +4256,17 @@ impl App {
             let rw = g.size().x + 14.0;
             let rx = if m.from_me { b.right() - rw - 6.0 } else { b.left() + 6.0 };
             let rr = Rect::from_min_size(pos2(rx, b.bottom() - 4.0), vec2(rw, 24.0));
-            p.rect_filled(rr, 12.0, if pal.dark { theme::hex(0x202c33) } else { Color32::WHITE });
-            p.rect_stroke(rr, 12.0, Stroke::new(1.5, pal.chat_bg), StrokeKind::Outside);
-            p.galley(rr.center() - g.size() / 2.0, g, pal.text);
+            // the pill pops when a reaction comes in or changes
+            let k = react_k;
+            let pill = Rect::from_center_size(rr.center(), rr.size() * k);
+            p.rect_filled(pill, 12.0 * k, if pal.dark { theme::hex(0x202c33) } else { Color32::WHITE });
+            p.rect_stroke(pill, 12.0 * k, Stroke::new(1.5, pal.chat_bg), StrokeKind::Outside);
+            if k < 1.0 {
+                let gk = p.layout_no_wrap(g.text().to_string(), font(13.0 * k), pal.text);
+                p.galley(pill.center() - gk.size() / 2.0, gk, pal.text);
+            } else {
+                p.galley(rr.center() - g.size() / 2.0, g, pal.text);
+            }
             let names: Vec<String> = m.reactions.iter().map(|(w, e)| format!("{e} {}", if w == "me" { "You".to_string() } else { self.store.person_name(w) })).collect();
             ui.interact(rr, Id::new(("reacts", chat, &m.id)), Sense::hover()).on_hover_text(names.join("\n"));
         }
@@ -4258,9 +4360,7 @@ impl App {
         // discard
         let db = Rect::from_center_size(pos2(row.left() + 30.0, row.bottom() - 31.0), vec2(40.0, 40.0));
         let dr = ui.interact(db, Id::new("rec-discard"), Sense::click());
-        if dr.hovered() {
-            p.circle_filled(db.center(), 20.0, pal.selected);
-        }
+        hover_circle(ui, &dr, db.center(), 20.0, pal.selected);
         p.text(db.center(), Align2::CENTER_CENTER, icon::DELETE, font(18.0), pal.danger);
         let dr = dr.on_hover_text("Discard");
         // red dot (blinking), time, level meter
@@ -4308,9 +4408,7 @@ impl App {
         for (i, opt) in pl.options.iter().enumerate() {
             let row = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), 46.0));
             let resp = ui.interact(row, Id::new(("poll", chat, &m.id, i)), Sense::click());
-            if resp.hovered() {
-                p.rect_filled(row, 6.0, pal.selected.gamma_multiply(0.5));
-            }
+            hover_rect(ui, &resp, row, 6.0, pal.selected.gamma_multiply(0.5));
             let chosen = mine.contains(&i);
             let c = pos2(row.left() + 12.0, row.top() + 16.0);
             if chosen {
@@ -4490,9 +4588,8 @@ impl App {
         // emoji + attach buttons
         let eb = Rect::from_center_size(pos2(row.left() + 30.0, row.bottom() - 31.0), vec2(40.0, 40.0));
         let er = ui.interact(eb, Id::new("emoji-btn"), Sense::click());
-        if er.hovered() || self.emoji_open {
-            ui.painter().circle_filled(eb.center(), 20.0, pal.selected);
-        }
+        let t = ease(ui.ctx().animate_bool_with_time(Id::new("emoji-btn-hl"), er.hovered() || self.emoji_open, anim_secs(0.12)));
+        hover_circle_t(ui, &er, eb.center(), 20.0, pal.selected, t);
         ui.painter().text(eb.center(), Align2::CENTER_CENTER, icon::EMOJI, font(20.0), pal.dim);
         if er.clicked() {
             self.emoji_open = !self.emoji_open;
@@ -4500,9 +4597,7 @@ impl App {
         }
         let ab = Rect::from_center_size(pos2(row.left() + 74.0, row.bottom() - 31.0), vec2(40.0, 40.0));
         let ar = ui.interact(ab, Id::new("attach-btn"), Sense::click());
-        if ar.hovered() {
-            ui.painter().circle_filled(ab.center(), 20.0, pal.selected);
-        }
+        hover_circle(ui, &ar, ab.center(), 20.0, pal.selected);
         ui.painter().text(ab.center(), Align2::CENTER_CENTER, icon::ADD, font(19.0), pal.dim);
         let mut pick = false;
         let mut new_poll = false;
@@ -4624,10 +4719,9 @@ impl App {
         if !picks.is_empty() {
             let rh = 46.0;
             let size = vec2(field.width().min(360.0), rh * picks.len() as f32 + 8.0);
-            let t = appear(ui.ctx(), Id::new("mention-appear"), 0.14);
-            let at = pos2(field.left(), field.top() - size.y - 8.0 + 8.0 * (1.0 - t));
+            let at = pos2(field.left(), field.top() - size.y - 8.0);
             egui::Area::new(Id::new("mention-list")).current_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-                ui.multiply_opacity(t);
+                crate::motion::tag(ui, crate::motion::Motion::Slide(vec2(0.0, 10.0)), 0);
                 let (r, _) = ui.allocate_exact_size(size, Sense::hover());
                 ui.painter().rect_filled(r.translate(vec2(0.0, 2.0)), 10.0, Color32::from_black_alpha(if pal.dark { 90 } else { 35 }));
                 ui.painter().rect_filled(r, 10.0, if pal.dark { theme::hex(0x233138) } else { Color32::WHITE });
@@ -4658,15 +4752,20 @@ impl App {
         // send button
         let sb = Rect::from_center_size(pos2(row.right() - 32.0, row.bottom() - 31.0), vec2(42.0, 42.0));
         let sr = ui.interact(sb, Id::new("send-btn"), Sense::click());
-        if !empty {
-            ui.painter().circle_filled(sb.center(), 21.0, pal.accent);
-            ui.painter().text(sb.center(), Align2::CENTER_CENTER, icon::SEND, font(17.0), if pal.dark { theme::hex(0x111b21) } else { Color32::WHITE });
-        } else {
+        // typing morphs the microphone into a green send button (it pops in with a little bounce)
+        let lin = ui.ctx().animate_bool_with_time(Id::new("send-morph"), !empty, anim_secs(0.2));
+        let down = ease(ui.ctx().animate_bool_with_time(Id::new("send-down"), sr.is_pointer_button_down_on(), anim_secs(0.08)));
+        if lin < 1.0 {
             // nothing typed: the button records a voice message
-            if sr.hovered() {
-                ui.painter().circle_filled(sb.center(), 21.0, pal.selected);
-            }
-            ui.painter().text(sb.center(), Align2::CENTER_CENTER, icon::MIC, font(18.0), pal.dim);
+            let k = 1.0 - ease(lin);
+            hover_circle_t(ui, &sr, sb.center(), 21.0, pal.selected, hov(ui, &sr) * k);
+            ui.painter().text(sb.center(), Align2::CENTER_CENTER, icon::MIC, font(18.0 * (0.6 + 0.4 * k)), pal.dim.gamma_multiply(k));
+        }
+        if lin > 0.0 {
+            let k = ease_back(lin) * (1.0 - 0.08 * down);
+            ui.painter().circle_filled(sb.center(), 21.0 * k, pal.accent);
+            let fg = if pal.dark { theme::hex(0x111b21) } else { Color32::WHITE };
+            ui.painter().text(sb.center() + vec2(-3.0 * (1.0 - ease(lin)), 0.0), Align2::CENTER_CENTER, icon::SEND, font((17.0 * k).max(1.0)), fg.gamma_multiply(ease(lin)));
         }
         if (sr.clicked() || send) && !empty {
             self.send_current();
@@ -4684,11 +4783,10 @@ impl App {
         // emoji picker
         if self.emoji_open {
             let w = 380.0f32.min(r.width() - 20.0);
-            let t = appear(ui.ctx(), Id::new("emoji-appear"), 0.16);
-            let pr = Rect::from_min_size(pos2(r.left() + 10.0, r.top() - 330.0 + 12.0 * (1.0 - t)), vec2(w, 320.0));
+            let pr = Rect::from_min_size(pos2(r.left() + 10.0, r.top() - 330.0), vec2(w, 320.0));
             let mut close = false;
             egui::Area::new(Id::new("emoji-picker")).current_pos(pr.min).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-                ui.multiply_opacity(t);
+                crate::motion::tag(ui, crate::motion::Motion::Slide(vec2(0.0, 10.0)), 0);
                 egui::Frame::popup(ui.style()).fill(if pal.dark { theme::hex(0x233138) } else { Color32::WHITE }).show(ui, |ui| {
                     ui.set_width(w - 16.0);
                     ui.horizontal(|ui| {
@@ -4778,6 +4876,7 @@ impl App {
         });
         let card = if pal.dark { theme::hex(0x233138) } else { Color32::WHITE };
         egui::Area::new(Id::new("attach-card")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            crate::motion::tag(ui, crate::motion::Motion::Modal, 0);
             egui::Frame::popup(ui.style()).fill(card).inner_margin(18.0).corner_radius(12.0).show(ui, |ui| {
                 let w = 460.0f32.min(screen.width() - 80.0);
                 ui.set_width(w);
@@ -4845,17 +4944,16 @@ impl App {
         let pal = self.pal;
         let screen = ctx.content_rect();
         let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        // fades in, rising a little
-        let t = appear(ctx, Id::new((id, "appear")), 0.18);
+        // (motion.rs fades the backdrop and zooms the card in and out)
         egui::Area::new(Id::new((id, "bg"))).fixed_pos(pos2(0.0, 0.0)).order(egui::Order::Foreground).show(ctx, |ui| {
             if ui.interact(screen, Id::new((id, "block")), Sense::click()).clicked() {
                 close = true;
             }
-            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((150.0 * t) as u8));
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
         });
         let card = if pal.dark { theme::hex(0x233138) } else { Color32::WHITE };
-        egui::Area::new(Id::new((id, "card"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 14.0 * (1.0 - t))).show(ctx, |ui| {
-            ui.multiply_opacity(t);
+        egui::Area::new(Id::new((id, "card"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            crate::motion::tag(ui, crate::motion::Motion::Modal, 0);
             egui::Frame::popup(ui.style()).fill(card).inner_margin(18.0).corner_radius(12.0).show(ui, |ui| {
                 ui.set_width(width.min(screen.width() - 80.0));
                 ui.set_max_height(screen.height() - 120.0);
@@ -5143,7 +5241,6 @@ impl App {
     fn viewer_ui(&mut self, ctx: &egui::Context) {
         let Some(v) = self.viewer.as_mut() else { return };
         let mut close = false;
-        let t = appear(ctx, Id::new("viewer-appear"), 0.18);
         let pass = ctx.cumulative_pass_nr();
         // keys go to the viewer, not a text box behind it
         ctx.memory_mut(|m| {
@@ -5158,7 +5255,6 @@ impl App {
             p.forget_hidden(pass);
         }
         egui::Area::new(Id::new("viewer")).fixed_pos(pos2(0.0, 0.0)).order(egui::Order::Foreground).show(ctx, |ui| {
-            ui.multiply_opacity(t);
             let screen = ctx.content_rect();
             let bg = ui.interact(screen, Id::new("viewer-bg"), Sense::click());
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(235));
@@ -5301,9 +5397,7 @@ impl App {
                 let r = Rect::from_center_size(pos2(x, screen.top() + 34.0), vec2(40.0, 40.0));
                 x -= 50.0;
                 let b = ui.interact(r, Id::new(id), Sense::click());
-                if b.hovered() {
-                    ui.painter().circle_filled(r.center(), 19.0, Color32::from_white_alpha(30));
-                }
+                hover_circle(ui, &b, r.center(), 19.0, Color32::from_white_alpha(30));
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, ic, font(18.0), white);
                 b.on_hover_text(tip).clicked()
             };
@@ -5339,8 +5433,17 @@ impl App {
         let pal = self.pal;
         let screen = ctx.content_rect();
         let mut y = screen.bottom() - 90.0;
-        for (i, (t, _)) in self.notices.iter().enumerate().rev().take(3) {
-            egui::Area::new(Id::new(("notice", i))).fixed_pos(pos2(screen.center().x, y)).pivot(Align2::CENTER_TOP).order(egui::Order::Tooltip).show(ctx, |ui| {
+        let mut moving = false;
+        for (t, born) in self.notices.iter().rev().take(3) {
+            // slides up and fades in, glides up when a newer one comes, fades out at the end
+            let age = born.elapsed().as_secs_f32();
+            let k = ease(age / anim_secs(0.25)) * ease((5.0 - age) / anim_secs(0.35));
+            let key = Id::new(("notice", t, format!("{born:?}")));
+            let ny = ctx.animate_value_with_time(key.with("y"), y, anim_secs(0.2));
+            moving |= k < 1.0 || (ny - y).abs() > 0.5;
+            egui::Area::new(key).fixed_pos(pos2(screen.center().x, ny + 20.0 * (1.0 - k))).pivot(Align2::CENTER_TOP).order(egui::Order::Tooltip).show(ctx, |ui| {
+                crate::motion::tag(ui, crate::motion::Motion::Still, 0);
+                ui.multiply_opacity(k);
                 egui::Frame::NONE.fill(if pal.dark { theme::hex(0xe9edef) } else { theme::hex(0x111b21) }).corner_radius(8.0).inner_margin(vec2(16.0, 10.0)).show(ui, |ui| {
                     ui.set_max_width(440.0);
                     ui.label(bidi::label(ui, t, font(14.0), if pal.dark { theme::hex(0x111b21) } else { Color32::WHITE }, 440.0, 12));
@@ -5348,7 +5451,11 @@ impl App {
             });
             y -= 50.0;
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        if moving {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 }
 
@@ -5425,9 +5532,7 @@ fn group_reactions(r: &[(String, String)]) -> Vec<(String, usize)> {
 /// A clickable row in the info panel: icon and text.
 fn info_row(ui: &mut Ui, pal: Pal, ic: &str, text: &str, col: Color32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 0.0, pal.hover);
-    }
+    hover_rect(ui, &resp, r, 0.0, pal.hover);
     let ic_col = if col == pal.text { pal.dim } else { col };
     ui.painter().text(pos2(r.left() + 36.0, r.center().y), Align2::CENTER_CENTER, ic, font(17.0), ic_col);
     let g = bidi::galley(ui.painter(), text, font(15.0), col, (r.width() - 84.0).max(20.0), 1);
@@ -5560,6 +5665,115 @@ fn appear(ctx: &egui::Context, id: Id, secs: f32) -> f32 {
         ctx.request_repaint();
     }
     ease(t)
+}
+
+/// Ease-out with a little overshoot, for things that pop in (badges, reactions, buttons).
+fn ease_back(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    let k = 1.9;
+    1.0 + (k + 1.0) * t * t * t + k * t * t
+}
+
+/// How hovered `resp` is, 0 → 1, fading over a short moment instead of snapping.
+fn hov(ui: &Ui, resp: &egui::Response) -> f32 {
+    ease(ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), anim_secs(0.12)))
+}
+
+/// The round highlight behind an icon button: grows and fades in on hover, darker while pressed.
+fn hover_circle(ui: &Ui, resp: &egui::Response, c: egui::Pos2, r: f32, col: Color32) {
+    hover_circle_t(ui, resp, c, r, col, hov(ui, resp));
+}
+
+fn hover_circle_t(ui: &Ui, resp: &egui::Response, c: egui::Pos2, r: f32, col: Color32, t: f32) {
+    let down = ease(ui.ctx().animate_bool_with_time(resp.id.with("down"), resp.is_pointer_button_down_on(), anim_secs(0.08)));
+    if t > 0.0 {
+        ui.painter().circle_filled(c, r * (0.8 + 0.2 * t) * (1.0 - 0.06 * down), col.gamma_multiply(t * (1.0 + 0.6 * down)));
+    }
+}
+
+/// A row's hover highlight, fading in and out.
+fn hover_rect(ui: &Ui, resp: &egui::Response, r: Rect, radius: f32, col: Color32) {
+    let t = hov(ui, resp);
+    if t > 0.0 {
+        ui.painter().rect_filled(r, radius, col.gamma_multiply(t));
+    }
+}
+
+/// Where a list row is drawn while the list reorders: (offset from its slot, opacity).
+fn row_motion(ctx: &egui::Context, id: Id, index: usize, row_h: f32) -> (f32, f32) {
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    // (slot, rows it started away from the slot, fade instead of slide, start, last pass drawn)
+    let (from, fade, start) = ctx.data_mut(|d| {
+        let e = d.get_temp_mut_or_insert_with(id, || (index, 0.0f32, false, f64::MIN, pass));
+        if e.0 != index {
+            let p = ((now - e.3) as f32 / anim_secs(0.3)).clamp(0.0, 1.0);
+            let cur = if e.2 { 0.0 } else { e.1 * (1.0 - ease(p)) };
+            let delta = e.0 as f32 + cur - index as f32;
+            if e.4 + 1 >= pass {
+                e.2 = delta.abs() > 2.5;
+                e.1 = if e.2 { 0.0 } else { delta };
+                e.3 = now;
+            } else {
+                e.3 = f64::MIN;
+            }
+            e.0 = index;
+        }
+        e.4 = pass;
+        (e.1, e.2, e.3)
+    });
+    let p = ((now - start) as f32 / anim_secs(if fade { 0.24 } else { 0.3 })).clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return (0.0, 1.0);
+    }
+    ctx.request_repaint();
+    if fade { (0.0, ease(p)) } else { (from * row_h * (1.0 - ease(p)), 1.0) }
+}
+
+/// Puts already-painted shapes `from..to` of `layer` on top of everything painted after them.
+fn raise_shapes(ctx: &egui::Context, layer: egui::LayerId, from: egui::layers::ShapeIdx, to: egui::layers::ShapeIdx) {
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        let mut moved = vec![];
+        for i in from.0..to.0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |c| moved.push((c.clip_rect, std::mem::replace(&mut c.shape, egui::Shape::Noop))));
+        }
+        for (clip, shape) in moved {
+            list.add(clip, shape);
+        }
+    });
+}
+
+/// Moves already-painted shapes `from..to` of `layer` by `d`, keeping their clip rectangles:
+/// slides a whole stretch of the UI without laying it out again.
+fn shift_shapes(ctx: &egui::Context, layer: egui::LayerId, from: egui::layers::ShapeIdx, to: egui::layers::ShapeIdx, d: egui::Vec2) {
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in from.0..to.0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |c| c.shape.translate(d));
+        }
+    });
+}
+
+/// 1 normally; when `value` changes on something that was on screen the pass before, dips
+/// and bounces back (a pop), for badges and reactions that just changed.
+fn pop_on_change(ctx: &egui::Context, id: Id, value: u64) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let start = ctx.data_mut(|d| {
+        let e = d.get_temp_mut_or_insert_with(id, || (value, f64::MIN, pass));
+        if e.0 != value {
+            e.1 = if e.2 + 1 >= pass { now } else { f64::MIN };
+            e.0 = value;
+        }
+        e.2 = pass;
+        e.1
+    });
+    let t = ((now - start) as f32 / anim_secs(0.32)).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    0.55 + 0.45 * ease_back(t)
 }
 
 /// A checkbox whose box has an outline: the theme draws widgets without one, which leaves an

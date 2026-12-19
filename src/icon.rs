@@ -1,33 +1,105 @@
 //! The app icon, drawn in code (no image files or decoders needed).
 
-/// RGBA pixels of a `size`×`size` chat-bubble icon: a green round bubble with a tail and
-/// three white dots.
+type V = (f32, f32);
+
+fn len(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
+}
+
+/// Signed distance to a rounded rectangle centred at `c` with half-size `h` and corner `r`.
+fn rounded_rect(p: V, c: V, h: V, r: f32) -> f32 {
+    let (qx, qy) = ((p.0 - c.0).abs() - h.0 + r, (p.1 - c.1).abs() - h.1 + r);
+    len(qx.max(0.0), qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// Approximate signed distance to an ellipse.
+fn ellipse(p: V, c: V, r: V) -> f32 {
+    (len((p.0 - c.0) / r.0, (p.1 - c.1) / r.1) - 1.0) * r.0.min(r.1)
+}
+
+/// Signed distance to a triangle.
+fn triangle(p: V, a: V, b: V, c: V) -> f32 {
+    let edge = |a: V, b: V| {
+        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+        let (wx, wy) = (p.0 - a.0, p.1 - a.1);
+        let t = ((wx * ex + wy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+        let d = len(wx - ex * t, wy - ey * t);
+        (d, ex * wy - ey * wx)
+    };
+    let (e0, e1, e2) = (edge(a, b), edge(b, c), edge(c, a));
+    let d = e0.0.min(e1.0).min(e2.0);
+    let inside = (e0.1 >= 0.0 && e1.1 >= 0.0 && e2.1 >= 0.0) || (e0.1 <= 0.0 && e1.1 <= 0.0 && e2.1 <= 0.0);
+    if inside { -d } else { d }
+}
+
+/// Union that rounds the seam between two shapes over `k` units.
+fn smooth_union(a: f32, b: f32, k: f32) -> f32 {
+    let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
+    b + (a - b) * h - k * h * (1.0 - h)
+}
+
+fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Blends `col` over `dst` with coverage `a`.
+fn over(dst: &mut [f32; 4], col: [f32; 3], a: f32) {
+    let out = a + dst[3] * (1.0 - a);
+    if out > 0.0 {
+        for i in 0..3 {
+            dst[i] = (col[i] * a + dst[i] * dst[3] * (1.0 - a)) / out;
+        }
+    }
+    dst[3] = out;
+}
+
+/// RGBA pixels of the `size`×`size` app icon: a rounded green tile with a soft gradient and
+/// a white chat bubble holding three green dots. Shapes are signed-distance fields, so every
+/// size gets anti-aliased edges without supersampling.
 pub fn rgba(size: usize) -> (Vec<u8>, u32, u32) {
-    let k = 64.0 / size as f32; // work in 64-unit design coordinates
+    let k = 64.0 / size as f32; // design units per pixel (the design is 64×64)
+    let cover = |d: f32| (0.5 - d / k).clamp(0.0, 1.0);
+    let small = size <= 24;
+    // the bubble: an ellipse with a curved tail at the bottom left
+    let bubble = |p: V| {
+        let body = ellipse(p, (32.0, 30.5), (20.0, 17.5));
+        let tail = triangle(p, (13.5, 50.0), (17.5, 38.5), (26.5, 45.0)) - 0.8;
+        smooth_union(body, tail, 5.0)
+    };
+    let top = [0x5c as f32, 0xe6 as f32, 0x8f as f32];
+    let bottom = [0x0b as f32, 0x93 as f32, 0x55 as f32];
+    let dot_col = [0x12 as f32, 0xa1 as f32, 0x5c as f32];
+    // tiny icons get bigger dots so they don't vanish
+    let dot_r = if small { 3.6f32.max(1.0 * k) } else { 3.4 };
     let mut px = vec![0u8; size * size * 4];
-    let green = [0x25, 0xd3, 0x66];
-    let (cx, cy, rad) = (33.0f32, 30.0f32, 26.0f32);
     for y in 0..size {
         for x in 0..size {
-            let (fx, fy) = ((x as f32 + 0.5) * k, (y as f32 + 0.5) * k);
-            let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-            // tail: a triangle at the bottom left
-            let tail = {
-                let (ax, ay, bx, by, qx, qy) = (6.0f32, 60.0f32, 14.0f32, 40.0f32, 28.0f32, 52.0f32);
-                let s = |px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32| (px - x2) * (y1 - y2) - (x1 - x2) * (py - y2);
-                let d1 = s(fx, fy, ax, ay, bx, by);
-                let d2 = s(fx, fy, bx, by, qx, qy);
-                let d3 = s(fx, fy, qx, qy, ax, ay);
-                !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-            };
-            if d > rad && !tail {
-                continue;
+            let p = ((x as f32 + 0.5) * k, (y as f32 + 0.5) * k);
+            let mut c = [0.0f32; 4];
+            // tile, with a diagonal gradient and a faint light at the top
+            let tile = rounded_rect(p, (32.0, 32.0), (30.0, 30.0), 14.0);
+            let t = ((p.0 * 0.35 + p.1) / 86.0).clamp(0.0, 1.0);
+            let mut col = mix(top, bottom, t);
+            if !small {
+                let glow = (1.0 - len(p.0 - 22.0, p.1 - 6.0) / 40.0).max(0.0);
+                col = mix(col, [255.0; 3], glow * glow * 0.22);
+            }
+            over(&mut c, col, cover(tile));
+            if !small {
+                // soft shadow under the bubble
+                let s = bubble((p.0, p.1 - 2.2));
+                let a = (1.0 - (s + 1.0) / 4.0).clamp(0.0, 1.0);
+                over(&mut c, [0.0, 60.0, 30.0], a * a * 0.28 * cover(tile));
+            }
+            over(&mut c, [255.0; 3], cover(bubble(p)));
+            for dx in [22.5f32, 32.0, 41.5] {
+                over(&mut c, dot_col, cover(len(p.0 - dx, p.1 - 30.5) - dot_r));
             }
             let i = (y * size + x) * 4;
-            let dot = [21.0f32, 33.0, 45.0].iter().any(|&dx| ((fx - dx).powi(2) + (fy - cy).powi(2)).sqrt() <= 4.2);
-            let c = if dot { [0xff, 0xff, 0xff] } else { green };
-            px[i..i + 3].copy_from_slice(&c);
-            px[i + 3] = 255;
+            for j in 0..3 {
+                px[i + j] = c[j].round().clamp(0.0, 255.0) as u8;
+            }
+            px[i + 3] = (c[3] * 255.0).round() as u8;
         }
     }
     (px, size as u32, size as u32)
@@ -89,6 +161,16 @@ pub fn png(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edges_are_smooth_and_corners_clear() {
+        let (px, w, _) = super::rgba(64);
+        let alpha = |x: usize, y: usize| px[(y * w as usize + x) * 4 + 3];
+        assert_eq!(alpha(0, 0), 0);
+        assert_eq!(alpha(32, 32), 255);
+        // the rounded corners have partly covered (anti-aliased) pixels
+        assert!(px.chunks(4).filter(|p| (1..255).contains(&p[3])).count() > 20);
+    }
+
     #[test]
     fn crc() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);

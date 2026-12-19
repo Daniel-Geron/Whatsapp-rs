@@ -55,7 +55,8 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, mak
     ctx.set_request_repaint_callback(move |info| {
         let _ = proxy.send_event(UserEvent::Repaint(info.delay));
     });
-    // Instant hover/press feedback; avoids a burst of animation frames on every mouse move.
+    // egui's own fades are off: motion.rs moves popups, menus and dialogs in and out, and the
+    // app animates its own hovers (this also avoids a burst of frames on every mouse move).
     ctx.all_styles_mut(|s| s.animation_time = 0.0);
     // Draw circles as real geometry instead of sampling pre-rasterized discs from the atlas.
     ctx.tessellation_options_mut(|o| o.prerasterized_discs = false);
@@ -83,6 +84,8 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         let mut full = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
+            // menus, popups and dialogs ease in and out
+            crate::motion::end_frame(ui.ctx());
         });
 
         gfx.state.handle_platform_output(&window, full.platform_output);
@@ -128,6 +131,12 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         full.textures_delta.clear();
 
         if repaint_delay.is_zero() {
+            // Animating: wait for the compositor's next frame, so animations step once per
+            // screen refresh (smooth, and no frames drawn that would never be shown).
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            }
             window.request_redraw();
         } else if repaint_delay < Duration::from_secs(3600 * 24) {
             let t = Instant::now() + repaint_delay;
