@@ -57,6 +57,14 @@ fn over(dst: &mut [f32; 4], col: [f32; 3], a: f32) {
 /// a white chat bubble holding three green dots. Shapes are signed-distance fields, so every
 /// size gets anti-aliased edges without supersampling.
 pub fn rgba(size: usize) -> (Vec<u8>, u32, u32) {
+    draw(size, true)
+}
+
+/// Where the three dots sit in the 64×64 design: x centres, y centre, radius and colour. The
+/// welcome screen draws the icon without them ([`draw`] with `dots: false`) and animates them.
+pub const DOTS: ([f32; 3], f32, f32, [u8; 3]) = ([22.5, 32.0, 41.5], 30.5, 3.4, [0x12, 0xa1, 0x5c]);
+
+pub fn draw(size: usize, dots: bool) -> (Vec<u8>, u32, u32) {
     let k = 64.0 / size as f32; // design units per pixel (the design is 64×64)
     let cover = |d: f32| (0.5 - d / k).clamp(0.0, 1.0);
     let small = size <= 24;
@@ -68,9 +76,9 @@ pub fn rgba(size: usize) -> (Vec<u8>, u32, u32) {
     };
     let top = [0x5c as f32, 0xe6 as f32, 0x8f as f32];
     let bottom = [0x0b as f32, 0x93 as f32, 0x55 as f32];
-    let dot_col = [0x12 as f32, 0xa1 as f32, 0x5c as f32];
+    let dot_col = DOTS.3.map(|c| c as f32);
     // tiny icons get bigger dots so they don't vanish
-    let dot_r = if small { 3.6f32.max(1.0 * k) } else { 3.4 };
+    let dot_r = if small { 3.6f32.max(1.0 * k) } else { DOTS.2 };
     let mut px = vec![0u8; size * size * 4];
     for y in 0..size {
         for x in 0..size {
@@ -92,8 +100,8 @@ pub fn rgba(size: usize) -> (Vec<u8>, u32, u32) {
                 over(&mut c, [0.0, 60.0, 30.0], a * a * 0.28 * cover(tile));
             }
             over(&mut c, [255.0; 3], cover(bubble(p)));
-            for dx in [22.5f32, 32.0, 41.5] {
-                over(&mut c, dot_col, cover(len(p.0 - dx, p.1 - 30.5) - dot_r));
+            for dx in DOTS.0.into_iter().filter(|_| dots) {
+                over(&mut c, dot_col, cover(len(p.0 - dx, p.1 - DOTS.1) - dot_r));
             }
             let i = (y * size + x) * 4;
             for j in 0..3 {

@@ -22,7 +22,9 @@ mod video;
 
 fn main() {
     let demo = std::env::args().any(|a| a == "--demo");
-    if !demo && !sys::claim_main_instance() {
+    let hidden = std::env::args().any(|a| a == "--background");
+    // (a hidden start at sign-in leaves an already running copy alone)
+    if !demo && !sys::claim_main_instance(!hidden) {
         return; // already open; it was brought to the front
     }
     if !demo {
@@ -36,7 +38,8 @@ fn main() {
         .with_inner_size([1200.0, 800.0])
         .with_min_inner_size([720.0, 480.0])
         .with_icon(egui::IconData { rgba, width, height });
-    if let Err(e) = backend::run(viewport, move |ctx| app::App::new(ctx, demo)) {
+    // started with Windows by "Background notifications": no window until you open it
+    if let Err(e) = backend::run(viewport, hidden, move |ctx| app::App::new(ctx, demo)) {
         eprintln!("{e}");
     }
 }

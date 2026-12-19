@@ -451,6 +451,20 @@ impl Drop for Player {
     }
 }
 
+/// Volume of voice messages, audio and videos played in the app, 0–1 (as f32 bits). Not used
+/// for notification sounds. Read by the speakers' callback, so a change is heard right away.
+static MEDIA_VOLUME: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
+
+pub fn set_media_volume(v: f32) {
+    MEDIA_VOLUME.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// The slider's 0–1 as a loudness factor: squared, so the middle sounds about half as loud.
+fn media_gain() -> f32 {
+    let v = f32::from_bits(MEDIA_VOLUME.load(Ordering::Relaxed));
+    v * v
+}
+
 fn open_output(pcm: Pcm, pos: Arc<AtomicU64>, paused: Arc<AtomicBool>, done: Arc<AtomicBool>, speed: Arc<AtomicU32>) -> Result<cpal::Stream, String> {
     let device = cpal::default_host().default_output_device().ok_or("No speakers found.")?;
     let config = device.default_output_config().map_err(|e| format!("Can't play audio: {e}"))?;
@@ -470,8 +484,11 @@ fn open_output(pcm: Pcm, pos: Arc<AtomicU64>, paused: Arc<AtomicBool>, done: Arc
         let src_ch = pcm.channels.max(1);
         let frames = pcm.samples.len() / src_ch;
         // automated tests play silently
-        let vol = if std::env::var_os("WRS_MUTE").is_some() { 0.0 } else { 1.0 };
+        let mute = std::env::var_os("WRS_MUTE").is_some();
+        // eases toward the set volume over a few ms, so moving the slider doesn't click
+        let mut gain = media_gain();
         let data = move |out: &mut [T], _: &_| {
+            let target = if mute { 0.0 } else { media_gain() };
             let silent = paused.load(Ordering::Relaxed) || done.load(Ordering::Relaxed);
             let step = pcm.rate as f64 / out_rate * f32::from_bits(speed.load(Ordering::Relaxed)) as f64;
             let mut p = f64::from_bits(pos.load(Ordering::Relaxed));
@@ -485,8 +502,9 @@ fn open_output(pcm: Pcm, pos: Arc<AtomicU64>, paused: Arc<AtomicBool>, done: Arc
                 for (c, s) in frame.iter_mut().enumerate() {
                     let sc = if src_ch == 1 { 0 } else { c.min(src_ch - 1) };
                     let v = if src_ch > 1 && c >= src_ch { 0.0 } else { pcm.samples[i * src_ch + sc] * (1.0 - t) + pcm.samples[(i + 1) * src_ch + sc] * t };
-                    *s = T::from_sample(v * vol);
+                    *s = T::from_sample(v * gain);
                 }
+                gain += (target - gain) * 0.002;
                 p += step;
             }
             if !silent {

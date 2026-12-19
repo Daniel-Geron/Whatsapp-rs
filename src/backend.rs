@@ -16,6 +16,8 @@ pub trait App {
     fn logic(&mut self, ctx: &egui::Context);
     fn ui(&mut self, ui: &mut egui::Ui);
     fn on_exit(&mut self) {}
+    /// The window was closed but the app keeps running in the background.
+    fn on_hide(&mut self) {}
 }
 
 enum UserEvent {
@@ -38,6 +40,9 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
     textures: Textures,
     next_repaint: Option<Instant>,
     clear_color: u32,
+    /// The window is hidden (running in the background): frames still run, so messages are
+    /// handled and notifications shown, but nothing is drawn.
+    hidden: bool,
 }
 
 /// Set when Ctrl+V is pressed; the app takes it to paste things egui doesn't (copied files).
@@ -45,8 +50,15 @@ pub static PASTE_KEY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 
 static CTRL_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, make: F) -> Result<(), String> {
-    let builder = test_placement(builder);
+/// "Background notifications" is on: closing the window hides it instead of quitting.
+pub static KEEP_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How often frames run while hidden and something asks for constant repaints (animations).
+const HIDDEN_TICK: Duration = Duration::from_millis(500);
+
+/// `hidden`: start with the window hidden (started with Windows, in the background).
+pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, hidden: bool, make: F) -> Result<(), String> {
+    let builder = test_placement(builder).with_visible(!hidden);
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| e.to_string())?;
@@ -69,11 +81,62 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, mak
         textures: Textures::default(),
         next_repaint: None,
         clear_color: 0,
+        hidden,
     };
     event_loop.run_app(&mut runner).map_err(|e| e.to_string())
 }
 
 impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
+    /// Runs a frame: drawn when the window is visible, just the app's logic when hidden.
+    fn wake(&mut self) {
+        if self.hidden {
+            self.paint();
+        } else if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+    }
+
+    fn schedule(&mut self, delay: Duration) {
+        let t = Instant::now() + delay;
+        self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
+    }
+
+    /// Something else showed the window (another launch, a notification click): draw again.
+    fn check_shown(&mut self) {
+        let Some(g) = &self.gfx else { return };
+        if self.hidden && g.window.is_visible() == Some(true) {
+            self.hidden = false;
+            g.window.set_visible(true); // keeps winit's idea of the window in step
+            g.window.request_redraw();
+        }
+    }
+
+    /// Takes the tray icon's Open / Quit.
+    fn tray_commands(&mut self, el: &ActiveEventLoop) {
+        use std::sync::atomic::Ordering;
+        if crate::sys::TRAY_QUIT.swap(false, Ordering::SeqCst) {
+            self.quit(el);
+            return;
+        }
+        if crate::sys::TRAY_SHOW.swap(false, Ordering::SeqCst) {
+            if let Some(g) = &self.gfx {
+                self.hidden = false;
+                g.window.set_visible(true);
+                g.window.set_minimized(false);
+                g.window.focus_window();
+                g.window.request_redraw();
+            }
+        }
+    }
+
+    fn quit(&mut self, el: &ActiveEventLoop) {
+        if let Some(app) = self.app.as_mut() {
+            app.on_exit();
+        }
+        crate::sys::tray_remove();
+        el.exit();
+    }
+
     fn paint(&mut self) {
         let (Some(gfx), Some(app)) = (self.gfx.as_mut(), self.app.as_mut()) else { return };
         let window = gfx.window.clone();
@@ -107,7 +170,10 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
 
         let t0 = Instant::now();
         let size = window.inner_size();
-        if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
+        let hidden = self.hidden;
+        if hidden {
+            drop(full.shapes);
+        } else if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
             let prims = self.ctx.tessellate(full.shapes, full.pixels_per_point);
             if gfx.surface.resize(w, h).is_ok() {
                 if let Ok(mut buf) = gfx.surface.buffer_mut() {
@@ -130,7 +196,11 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         }
         full.textures_delta.clear();
 
-        if repaint_delay.is_zero() {
+        if hidden {
+            if repaint_delay < Duration::from_secs(3600 * 24) {
+                self.schedule(repaint_delay.max(HIDDEN_TICK));
+            }
+        } else if repaint_delay.is_zero() {
             // Animating: wait for the compositor's next frame, so animations step once per
             // screen refresh (smooth, and no frames drawn that would never be shown).
             #[cfg(windows)]
@@ -139,8 +209,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             }
             window.request_redraw();
         } else if repaint_delay < Duration::from_secs(3600 * 24) {
-            let t = Instant::now() + repaint_delay;
-            self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
+            self.schedule(repaint_delay);
         }
     }
 }
@@ -173,22 +242,39 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
         if let Some(make) = self.make.take() {
             self.app = Some(make(&self.ctx));
         }
-        window.request_redraw();
+        let hidden = self.hidden;
+        if !hidden {
+            window.request_redraw();
+        }
         self.gfx = Some(Gfx { window, surface, state, info });
+        if hidden {
+            self.paint(); // first frame: connects and starts listening for messages
+        }
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.check_shown();
+        let hidden = self.hidden;
         let Some(gfx) = self.gfx.as_mut() else { return };
         match &event {
             WindowEvent::RedrawRequested => {
-                self.paint();
+                if !hidden {
+                    self.paint();
+                }
                 return;
             }
             WindowEvent::CloseRequested => {
-                if let Some(app) = self.app.as_mut() {
-                    app.on_exit();
+                if KEEP_RUNNING.load(std::sync::atomic::Ordering::SeqCst) {
+                    gfx.window.set_visible(false);
+                    self.hidden = true;
+                    if let Some(app) = self.app.as_mut() {
+                        app.on_hide();
+                    }
+                    // one more frame so the app notices it lost focus (and goes offline)
+                    self.paint();
+                } else {
+                    self.quit(el);
                 }
-                el.exit();
                 return;
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -212,14 +298,18 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         let UserEvent::Repaint(delay) = event;
-        let Some(gfx) = self.gfx.as_ref() else { return };
-        if delay.is_zero() {
-            gfx.window.request_redraw();
+        if self.gfx.is_none() {
+            return;
+        }
+        self.tray_commands(el);
+        self.check_shown();
+        if delay.is_zero() && !self.hidden {
+            self.wake();
         } else if delay < Duration::from_secs(3600 * 24) {
-            let t = Instant::now() + delay;
-            self.next_repaint = Some(self.next_repaint.map_or(t, |n| n.min(t)));
+            // while hidden, a burst of wake-ups (messages arriving) becomes one frame
+            self.schedule(if self.hidden { delay.max(Duration::from_millis(50)) } else { delay });
         }
     }
 
@@ -227,10 +317,11 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
         match self.next_repaint {
             Some(t) if Instant::now() >= t => {
                 self.next_repaint = None;
-                if let Some(g) = &self.gfx {
-                    g.window.request_redraw();
+                self.wake();
+                match self.next_repaint {
+                    Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+                    None => el.set_control_flow(ControlFlow::Wait),
                 }
-                el.set_control_flow(ControlFlow::Wait);
             }
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
             None => el.set_control_flow(ControlFlow::Wait),

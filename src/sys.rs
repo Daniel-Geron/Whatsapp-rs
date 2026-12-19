@@ -201,16 +201,16 @@ fn find_main_window() -> windows_sys::Win32::Foundation::HWND {
     found
 }
 
-/// Single-instance guard. Returns false if another window is already open (and brings that
-/// one to the front).
-pub fn claim_main_instance() -> bool {
+/// Single-instance guard. Returns false if another copy is already running (and, with
+/// `show`, brings its window to the front, even if it was hidden in the background).
+pub fn claim_main_instance(show: bool) -> bool {
     unsafe {
         let name = wide("whatsapp-rs-main-window");
         // the handle is deliberately never closed: it lives as long as the process
         let _ = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
             let h = find_main_window();
-            if !h.is_null() {
+            if show && !h.is_null() {
                 ShowWindow(h, SW_RESTORE);
                 SetForegroundWindow(h);
             }
@@ -258,5 +258,184 @@ pub fn shell_thumbnail(path: &std::path::Path, size: i32) -> Option<(u32, u32, V
             CoUninitialize();
         }
         r
+    }
+}
+
+// ------------------------------------------------------------------ running in the background
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Starts the app hidden (`--background`) when you sign in to Windows, or stops doing so.
+pub fn set_autostart(on: bool) {
+    use windows_sys::Win32::System::Registry::RegDeleteKeyValueW;
+    if on {
+        if let Ok(exe) = std::env::current_exe() {
+            set(RUN_KEY, Some(TITLE), &format!("\"{}\" --background", exe.display()));
+        }
+    } else {
+        let (k, n) = (wide(RUN_KEY), wide(TITLE));
+        unsafe {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), n.as_ptr());
+        }
+    }
+}
+
+/// Set by the tray icon: show the window again / quit the app. The UI thread takes them.
+pub static TRAY_SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static TRAY_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The tray icon's hidden window (0 = no icon), and what wakes the UI thread.
+static TRAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TRAY_WAKE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
+
+const WM_TRAY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+const CMD_OPEN: usize = 1;
+const CMD_QUIT: usize = 2;
+
+/// Shows or removes the notification-area icon. Clicking it opens the window; right-click
+/// offers Open and Quit. It runs its own little window and message loop on a thread.
+pub fn tray(on: bool, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    *TRAY_WAKE.lock().unwrap() = Some(wake);
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst);
+    if on && hwnd == 0 {
+        TRAY_HWND.store(1, Ordering::SeqCst); // starting
+        let _ = std::thread::Builder::new().name("tray".into()).spawn(tray_thread);
+    } else if !on && hwnd > 1 {
+        unsafe {
+            PostMessageW(hwnd as _, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+/// Removes the tray icon right away (before the process exits, so no stale icon is left).
+pub fn tray_remove() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
+    let hwnd = TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd > 1 {
+        unsafe {
+            SendMessageW(hwnd as _, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+fn tray_wake() {
+    if let Some(w) = TRAY_WAKE.lock().unwrap().as_ref() {
+        w();
+    }
+}
+
+fn tray_icon_data(hwnd: windows_sys::Win32::Foundation::HWND) -> windows_sys::Win32::UI::Shell::NOTIFYICONDATAW {
+    use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NOTIFYICONDATAW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, GetSystemMetrics, LR_DEFAULTCOLOR, SM_CXSMICON};
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
+    let (rgba, w, h) = crate::icon::rgba(size as usize);
+    let png = crate::icon::png(&rgba, w, h);
+    let icon = unsafe { CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, size, size, LR_DEFAULTCOLOR) };
+    let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    d.hWnd = hwnd;
+    d.uID = 1;
+    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    d.uCallbackMessage = WM_TRAY;
+    d.hIcon = icon;
+    for (i, c) in TITLE.encode_utf16().take(d.szTip.len() - 1).enumerate() {
+        d.szTip[i] = c;
+    }
+    d
+}
+
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "system" fn tray_proc(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_DELETE, Shell_NotifyIconW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        if msg == TASKBAR_CREATED.load(Ordering::Relaxed) && msg != 0 {
+            // Explorer restarted: put the icon back
+            let d = tray_icon_data(hwnd);
+            Shell_NotifyIconW(NIM_ADD, &d);
+            return 0;
+        }
+        match msg {
+            WM_TRAY => {
+                match (lp & 0xffff) as u32 {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        TRAY_SHOW.store(true, Ordering::SeqCst);
+                        tray_wake();
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        let menu = CreatePopupMenu();
+                        let open = wide("Open WhatsApp-rs");
+                        let quit = wide("Quit");
+                        AppendMenuW(menu, MF_STRING, CMD_OPEN, open.as_ptr());
+                        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                        AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());
+                        SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
+                        let mut pt = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut pt);
+                        // needed so the menu closes when you click elsewhere
+                        SetForegroundWindow(hwnd);
+                        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, std::ptr::null());
+                        DestroyMenu(menu);
+                        match cmd as usize {
+                            CMD_OPEN => TRAY_SHOW.store(true, Ordering::SeqCst),
+                            CMD_QUIT => TRAY_QUIT.store(true, Ordering::SeqCst),
+                            _ => {}
+                        }
+                        tray_wake();
+                    }
+                    _ => {}
+                }
+                0
+            }
+            WM_CLOSE => {
+                let d = tray_icon_data(hwnd);
+                Shell_NotifyIconW(NIM_DELETE, &d);
+                DestroyIcon(d.hIcon);
+                DestroyWindow(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                TRAY_HWND.store(0, Ordering::SeqCst);
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn tray_thread() {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{NIM_ADD, Shell_NotifyIconW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let inst = GetModuleHandleW(std::ptr::null());
+        let class = wide("whatsapp-rs-tray");
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(tray_proc);
+        wc.hInstance = inst;
+        wc.lpszClassName = class.as_ptr();
+        RegisterClassW(&wc);
+        let tc = wide("TaskbarCreated");
+        TASKBAR_CREATED.store(RegisterWindowMessageW(tc.as_ptr()), Ordering::Relaxed);
+        let hwnd = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
+        if hwnd.is_null() {
+            TRAY_HWND.store(0, Ordering::SeqCst);
+            return;
+        }
+        TRAY_HWND.store(hwnd as usize, Ordering::SeqCst);
+        let d = tray_icon_data(hwnd);
+        Shell_NotifyIconW(NIM_ADD, &d);
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }

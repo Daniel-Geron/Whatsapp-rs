@@ -6,7 +6,7 @@ use crate::net::{ChatAct, ChatInfo, Conn, Item, Meta, Net};
 use crate::links;
 use crate::store::{Kind, LinkPreview, Msg, Quote, Status, Store};
 use crate::theme::{self, Pal, bold, font, icon};
-use chrono::{Datelike, Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone, Timelike};
 use egui::{
     Align2, Color32, CornerRadius, Id, Key, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
     pos2, vec2,
@@ -124,6 +124,10 @@ enum Action {
     Archive(String, bool),
     /// Mute forever / unmute.
     Mute(String, bool),
+    /// A chat's own notification sound (see `Settings::chat_sounds`); None = the default.
+    ChatSound(String, Option<String>),
+    /// Pick a sound file for this chat.
+    PickChatSound(String),
     /// Star / unstar a message.
     Star(String, String),
     Forward(String, String),
@@ -264,7 +268,8 @@ pub struct App {
     /// Files from the Open dialog, the clipboard or a drop, prepared on a worker thread.
     picked: Arc<std::sync::Mutex<Vec<media::Staged>>>,
     /// A sound file chosen in the (off-thread) Open dialog, waiting to be applied.
-    sound_pick: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// A picked sound file, and the chat it's for (None = the default sound).
+    sound_pick: Arc<std::sync::Mutex<Option<(Option<String>, PathBuf)>>>,
     /// Files waiting in the send preview.
     attach: Option<Attach>,
     settings: Settings,
@@ -334,6 +339,21 @@ struct Settings {
     /// Your own sound's file name (in `sounds\`), kept while a built-in one is picked.
     #[serde(default)]
     custom: String,
+    /// Keep running in the tray after the window is closed, and start with Windows, so
+    /// notifications still come.
+    #[serde(default)]
+    background: bool,
+    /// Per-chat notification sounds (chat id → sound): "windows", "none", "preset:<id>" or
+    /// a file name in `sounds\`. Chats not listed use `sound`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    chat_sounds: std::collections::BTreeMap<String, String>,
+    /// Volume of voice messages, audio and videos (0–1); notification sounds aren't affected.
+    #[serde(default = "full")]
+    media_volume: f32,
+}
+
+fn full() -> f32 {
+    1.0
 }
 
 fn yes() -> bool {
@@ -348,7 +368,7 @@ impl Settings {
         let mut s: Settings = std::fs::read(Self::path())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(Settings { theme: String::new(), notifications: true, sound: String::new(), custom: String::new() });
+            .unwrap_or(Settings { notifications: true, media_volume: 1.0, ..Default::default() });
         if s.custom.is_empty() && !s.sound.is_empty() && !s.sound.starts_with("preset:") {
             s.custom = s.sound.clone();
         }
@@ -359,7 +379,18 @@ impl Settings {
             let _ = std::fs::write(Self::path(), b);
         }
     }
+    /// Turns running in the background (tray icon, start with Windows) on or off to match.
+    /// `autostart: false` (demo mode) leaves Windows' startup list alone.
+    fn apply_background(&self, ctx: &egui::Context, autostart: bool) {
+        crate::backend::KEEP_RUNNING.store(self.background, std::sync::atomic::Ordering::SeqCst);
+        let c = ctx.clone();
+        crate::sys::tray(self.background, Arc::new(move || c.request_repaint()));
+        if autostart {
+            crate::sys::set_autostart(self.background);
+        }
+    }
     fn apply(&self, ctx: &egui::Context) {
+        crate::audio::set_media_volume(self.media_volume);
         ctx.set_theme(match self.theme.as_str() {
             "light" => egui::ThemePreference::Light,
             "dark" => egui::ThemePreference::Dark,
@@ -504,6 +535,17 @@ impl App {
             settings.theme = std::env::args().nth(i + 1).unwrap_or_default();
         }
         settings.apply(ctx);
+        if demo {
+            settings.background = std::env::args().any(|a| a == "--keep-running");
+            settings.apply_background(ctx, false);
+        } else {
+            settings.apply_background(ctx, true);
+            if !ready {
+                // started hidden but not linked yet: show the window, it needs the QR code
+                crate::sys::TRAY_SHOW.store(true, std::sync::atomic::Ordering::SeqCst);
+                ctx.request_repaint();
+            }
+        }
         // `UI_TEST_ZOOM=1.5` (screenshots): draws everything larger, like a high-DPI screen
         if let Some(z) = std::env::var("UI_TEST_ZOOM").ok().and_then(|z| z.parse::<f32>().ok()) {
             ctx.set_zoom_factor(z);
@@ -602,7 +644,7 @@ impl App {
             msg_sel: None,
             msg_sel_from: (0..0, bidi::Unit::Char),
             // `--demo --sound <file>`: as if that file was chosen in ⋯ → Choose…, for testing
-            sound_pick: Arc::new(std::sync::Mutex::new(if demo { std::env::args().skip_while(|a| a != "--sound").nth(1).map(PathBuf::from) } else { None })),
+            sound_pick: Arc::new(std::sync::Mutex::new(if demo { std::env::args().skip_while(|a| a != "--sound").nth(1).map(|p| (None, PathBuf::from(p))) } else { None })),
             picked: Arc::new(std::sync::Mutex::new(match std::env::args().skip_while(|a| a != "--attach").nth(1) {
                 Some(p) if demo => vec![media::stage_files(vec![p.into()])],
                 _ => vec![],
@@ -625,16 +667,26 @@ impl App {
     }
 
     /// The custom notification sound, if one is set and its file is still there.
+    /// The default notification sound's file; None = the Windows sound.
     fn custom_sound(&self) -> Option<PathBuf> {
-        let s = &self.settings.sound;
-        if s.is_empty() {
-            return None;
+        sound_file(&self.settings.sound)
+    }
+
+    /// The sound a chat plays: its own, or the default.
+    fn chat_sound_key(&self, chat: &str) -> &str {
+        self.settings.chat_sounds.get(chat).unwrap_or(&self.settings.sound)
+    }
+
+    /// A sound's name as the menus show it.
+    fn sound_label(&self, key: &str) -> String {
+        match key {
+            "" | "windows" => "Windows sound".into(),
+            "none" => "No sound".into(),
+            _ => match key.strip_prefix("preset:") {
+                Some(id) => crate::sounds::PRESETS.iter().find(|p| p.0 == id).map_or(id, |p| p.1).to_string(),
+                None => key.split_once('-').map_or(key, |(_, n)| n).to_string(),
+            },
         }
-        if let Some(id) = s.strip_prefix("preset:") {
-            return crate::sounds::path(id);
-        }
-        let p = crate::store::data_dir().join("sounds").join(s);
-        p.exists().then_some(p)
     }
 
     /// Your own sound file (whether or not it's the one in use).
@@ -643,25 +695,79 @@ impl App {
         (!self.settings.custom.is_empty() && p.exists()).then_some(p)
     }
 
+    /// Asks for a sound file (off the UI thread); `chat` None = for the default sound.
+    fn pick_sound(&self, ctx: &egui::Context, chat: Option<String>) {
+        let (owner, slot, ctx) = (crate::sys::own_window(), self.sound_pick.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            if let Some(p) = crate::sys::pick_sound(owner) {
+                *slot.lock().unwrap() = Some((chat, p));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     /// Keeps a copy of a chosen sound file (so moving or deleting the original doesn't
-    /// break it), makes it the notification sound and plays it once.
-    fn set_sound(&mut self, src: &std::path::Path) {
+    /// break it), makes it the default sound or `chat`'s sound, and plays it once.
+    fn set_sound(&mut self, chat: Option<String>, src: &std::path::Path) {
         let dir = crate::store::data_dir().join("sounds");
-        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let file = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "sound.wav".into());
         let name = format!("{}-{file}", now());
         match std::fs::copy(src, dir.join(&name)) {
             Ok(_) => {
-                self.settings.sound = name.clone();
-                self.settings.custom = name;
+                let what = match chat {
+                    Some(c) => {
+                        let n = self.store.chats.get(&c).map(|ch| self.store.chat_name(ch)).unwrap_or_default();
+                        self.settings.chat_sounds.insert(c, name.clone());
+                        format!("Sound for {n}: {file}")
+                    }
+                    None => {
+                        self.settings.sound = name.clone();
+                        self.settings.custom = name.clone();
+                        format!("Notification sound: {file}")
+                    }
+                };
                 self.settings.save();
-                if let Some(p) = self.custom_sound() {
-                    crate::sys::play_sound(&p);
-                }
-                self.notice(format!("Notification sound: {file}"));
+                self.prune_sounds();
+                play_sound_key(&name);
+                self.notice(what);
             }
             Err(e) => self.notice(format!("Couldn't use that sound: {e}")),
+        }
+    }
+
+    /// Deletes copied sound files nothing uses any more.
+    fn prune_sounds(&self) {
+        let s = &self.settings;
+        let used = |n: &str| s.sound == n || s.custom == n || s.chat_sounds.values().any(|v| v == n);
+        if let Ok(rd) = std::fs::read_dir(crate::store::data_dir().join("sounds")) {
+            for e in rd.flatten() {
+                if !used(&e.file_name().to_string_lossy()) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+
+    /// The "Notification sound" choices for a chat's menus.
+    fn chat_sound_menu(&self, ui: &mut Ui, chat: &str, actions: &mut Vec<Action>) {
+        let current = self.settings.chat_sounds.get(chat);
+        let mut choices: Vec<(Option<String>, String)> = vec![(None, format!("Default ({})", self.sound_label(&self.settings.sound)))];
+        choices.push((Some("windows".into()), "Windows sound".into()));
+        choices.extend(crate::sounds::PRESETS.iter().map(|(id, n)| (Some(format!("preset:{id}")), n.to_string())));
+        if let Some(c) = current.filter(|c| !matches!(c.as_str(), "windows" | "none") && !c.starts_with("preset:")) {
+            choices.push((Some(c.clone()), self.sound_label(c)));
+        }
+        choices.push((Some("none".into()), "No sound".into()));
+        for (key, label) in choices {
+            if ui.radio(current == key.as_ref(), label).clicked() {
+                actions.push(Action::ChatSound(chat.to_string(), key));
+            }
+        }
+        ui.separator();
+        if ui.button("Your own…").on_hover_text("Pick a .wav or .mp3 for this chat").clicked() {
+            actions.push(Action::PickChatSound(chat.to_string()));
+            ui.close();
         }
     }
 
@@ -1167,9 +1273,10 @@ impl App {
                             } else {
                                 preview
                             };
-                            let custom = self.custom_sound();
-                            crate::sys::notify(&cname, &body, &chat, custom.is_none());
-                            if let Some(p) = custom {
+                            let key = self.chat_sound_key(&chat).to_string();
+                            let file = sound_file(&key);
+                            crate::sys::notify(&cname, &body, &chat, file.is_none() && key != "none");
+                            if let Some(p) = file {
                                 crate::sys::play_sound(&p);
                             }
                         }
@@ -1851,6 +1958,20 @@ impl App {
                     conn.chat_act(c, ChatAct::Mute(on));
                 }
             }
+            Action::ChatSound(c, key) => {
+                match &key {
+                    Some(k) => {
+                        self.settings.chat_sounds.insert(c.clone(), k.clone());
+                    }
+                    None => {
+                        self.settings.chat_sounds.remove(&c);
+                    }
+                }
+                self.settings.save();
+                self.prune_sounds();
+                play_sound_key(self.chat_sound_key(&c));
+            }
+            Action::PickChatSound(c) => self.pick_sound(ctx, Some(c)),
             Action::Star(c, id) => {
                 let Some(ch) = self.store.chats.get_mut(&c) else { return };
                 let Some(i) = ch.find(&id) else { return };
@@ -2605,6 +2726,14 @@ impl App {
             if check(ui, &mut self.settings.notifications, "Notifications").changed() {
                 changed = true;
             }
+            {
+                let r = check(ui, &mut self.settings.background, "Background notifications")
+                    .on_hover_text("Keeps WhatsApp-rs running in the tray after you close the window, and starts it with Windows, so notifications still come.\nRight-click the tray icon to quit.");
+                if r.changed() {
+                    self.settings.apply_background(ui.ctx(), !self.demo);
+                    changed = true;
+                }
+            }
             ui.label(egui::RichText::new("Notification sound").font(font(12.5)).color(pal.dim));
             let mut choices: Vec<(String, String)> = vec![(String::new(), "Windows default".into())];
             choices.extend(crate::sounds::PRESETS.iter().map(|(id, n)| (format!("preset:{id}"), n.to_string())));
@@ -2624,19 +2753,57 @@ impl App {
             }
             ui.horizontal(|ui| {
                 if ui.button("Your own…").on_hover_text("Pick a .wav or .mp3 to play for new messages").clicked() {
-                    let (owner, slot, ctx) = (crate::sys::own_window(), self.sound_pick.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || {
-                        if let Some(p) = crate::sys::pick_sound(owner) {
-                            *slot.lock().unwrap() = Some(p);
-                            ctx.request_repaint();
-                        }
-                    });
+                    self.pick_sound(ui.ctx(), None);
                 }
                 if ui.button("▶ Play").clicked() {
                     match self.custom_sound() {
                         Some(p) => crate::sys::play_sound(&p),
                         None => crate::sys::play_default_sound(),
                     }
+                }
+            });
+            ui.separator();
+            ui.label(egui::RichText::new("Voice messages and videos").font(font(12.5)).color(pal.dim));
+            ui.horizontal(|ui| {
+                let v = &mut self.settings.media_volume;
+                let icon = if *v <= 0.0 { "\u{E74F}" } else if *v < 0.5 { "\u{E993}" } else { "\u{E767}" };
+                // the speaker mutes / unmutes
+                if ui.add(egui::Button::new(egui::RichText::new(icon).font(font(15.0)).color(pal.dim)).frame(false))
+                    .on_hover_text(if *v <= 0.0 { "Unmute" } else { "Mute" })
+                    .clicked()
+                {
+                    // unmuting goes back to the level you had
+                    let key = Id::new("volume-before-mute");
+                    if *v <= 0.0 {
+                        *v = ui.ctx().data(|d| d.get_temp::<f32>(key)).filter(|b| *b > 0.0).unwrap_or(1.0);
+                    } else {
+                        let before = *v;
+                        ui.ctx().data_mut(|d| d.insert_temp(key, before));
+                        *v = 0.0;
+                    }
+                    changed = true;
+                }
+                // a green filled track and a round knob
+                let (rect, r) = ui.allocate_exact_size(vec2(130.0, 18.0), Sense::click_and_drag());
+                let (x0, x1) = (rect.left() + 7.0, rect.right() - 7.0);
+                if r.dragged() || r.clicked() || r.is_pointer_button_down_on() {
+                    if let Some(p) = r.interact_pointer_pos() {
+                        *v = ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                    }
+                }
+                let y = rect.center().y;
+                let kx = x0 + (x1 - x0) * *v;
+                let p = ui.painter();
+                p.rect_filled(Rect::from_min_max(pos2(x0, y - 2.0), pos2(x1, y + 2.0)), 2.0, pal.line);
+                p.rect_filled(Rect::from_min_max(pos2(x0, y - 2.0), pos2(kx, y + 2.0)), 2.0, pal.accent);
+                let grow = hov(ui, &r);
+                p.circle_filled(pos2(kx, y), 6.0 + 1.5 * grow, pal.accent);
+                let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+                crate::audio::set_media_volume(*v);
+                ui.label(egui::RichText::new(format!("{:.0}%", *v * 100.0)).font(font(12.5)).color(pal.dim));
+                // saved when you let go, not on every step of a drag
+                if r.drag_stopped() || r.clicked() {
+                    changed = true;
                 }
             });
             if changed {
@@ -3035,6 +3202,7 @@ impl App {
         } else {
             (false, false)
         };
+        let me = &*self;
         resp.context_menu(|ui| {
             ui.set_min_width(180.0);
             if ui.button(if pinned { "Unpin chat" } else { "Pin chat" }).clicked() {
@@ -3052,6 +3220,7 @@ impl App {
             if ui.button(if muted { "Unmute notifications" } else { "Mute notifications" }).clicked() {
                 actions.push(Action::Mute(id_s.clone(), !muted));
             }
+            ui.menu_button("Notification sound", |ui| me.chat_sound_menu(ui, &id_s, actions));
             if ui.button(if archived { "Unarchive chat" } else { "Archive chat" }).clicked() {
                 actions.push(Action::Archive(id_s.clone(), !archived));
             }
@@ -3457,6 +3626,13 @@ impl App {
             if info_row(ui, pal, icon::MUTE, if muted { "Unmute notifications" } else { "Mute notifications" }, pal.text).clicked() {
                 actions.push(Action::Mute(chat_s.clone(), !muted));
             }
+            let sound = match self.settings.chat_sounds.get(chat) {
+                Some(k) => self.sound_label(k),
+                None => format!("Default ({})", self.sound_label(&self.settings.sound)),
+            };
+            let sr = info_row(ui, pal, icon::BELL, &format!("Notification sound   ·   {sound}"), pal.text);
+            let me = &*self;
+            egui::Popup::menu(&sr).show(|ui| me.chat_sound_menu(ui, chat, actions));
             let eph_label = |s: u32| match s {
                 0 => "Off",
                 86400 => "24 hours",
@@ -3559,30 +3735,158 @@ impl App {
         }
     }
 
+    /// The screen shown while no chat is open: the app icon pops in, then now and then its
+    /// dots bounce like someone typing and a soft ring ripples out. Between those bursts
+    /// nothing moves, so it costs nothing while idle.
     fn landing(&self, ui: &mut Ui) {
         let pal = self.pal;
+        let ctx = ui.ctx().clone();
         let r = ui.max_rect();
-        ui.painter().rect_filled(r, 0.0, if pal.dark { theme::hex(0x222e35) } else { theme::hex(0xf0f2f5) });
-        let c = r.center();
-        let (rgba, w, h) = crate::icon::rgba(96);
-        let _ = (rgba, w, h);
-        ui.painter().circle_filled(c - vec2(0.0, 80.0), 52.0, if pal.dark { theme::hex(0x2a3942) } else { theme::hex(0xdfe5e7) });
-        ui.painter().text(c - vec2(0.0, 80.0), Align2::CENTER_CENTER, "💬", font(48.0), pal.accent);
-        ui.painter().text(c, Align2::CENTER_CENTER, "WhatsApp-rs", font(30.0), pal.text);
-        ui.painter().text(
-            c + vec2(0.0, 40.0),
+        let p = ui.painter().with_clip_rect(r);
+        p.rect_filled(r, 0.0, if pal.dark { theme::hex(0x222e35) } else { theme::hex(0xf0f2f5) });
+        let moving = crate::motion::enabled();
+        let s = if moving { shown_for(&ctx, Id::new("landing")) / anim_secs(1.0) } else { 99.0 };
+        let fade = |delay: f32, len: f32| ease((s - delay) / len);
+
+        // the icon, drawn without its dots (they're animated below), cached as a texture
+        let size = 112.0;
+        let px = (size * ctx.pixels_per_point() * 1.1).ceil() as usize;
+        // (loading the texture takes the context's lock, so not inside `data_mut`)
+        let key = Id::new("landing-icon");
+        let tex = match ctx.data(|d| d.get_temp::<(usize, egui::TextureHandle)>(key)) {
+            Some((n, tex)) if n == px => tex,
+            _ => {
+                let (rgba, w, h) = crate::icon::draw(px, false);
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                let tex = ctx.load_texture("landing-icon", img, TextureOptions::LINEAR);
+                ctx.data_mut(|d| d.insert_temp(key, (px, tex.clone())));
+                tex
+            }
+        };
+
+        // a burst of typing dots, a little hop and a ripple: every 7 s for the first minute,
+        // then every 30 s so a window left open here stays calm
+        let (start, period) = if s < 60.9 { (0.9, 7.0) } else { (60.9, 30.0) };
+        let cycle = if s > start { (s - start) % period } else { -1.0 };
+        let burst = cycle >= 0.0 && cycle < 2.2;
+        let hop = if (0.0..0.45).contains(&cycle) { (cycle / 0.45 * std::f32::consts::PI).sin() } else { 0.0 };
+
+        let centre = r.center() - vec2(0.0, 86.0);
+        let pop = if s < 0.7 { ease_back(s / 0.6).max(0.0) } else { 1.0 };
+        let alpha = fade(0.0, 0.3);
+        let scale = (0.55 + 0.45 * pop) * (1.0 + 0.05 * hop);
+        let icon = Rect::from_center_size(centre - vec2(0.0, 5.0 * hop), egui::Vec2::splat(size * scale));
+        let unit = icon.width() / 64.0; // the icon's design units, in points
+        let tile = icon.shrink(2.0 * unit);
+        let corner = 14.0 * unit;
+
+        // a soft glow behind the icon, breathing a little during bursts
+        let glow = if pal.dark { 3.0 } else { 3.5 } * alpha * (1.0 + 0.5 * hop);
+        for i in 0..14 {
+            let rad = size * (1.12 - i as f32 * 0.04) * scale;
+            p.circle_filled(centre, rad, pal.accent.gamma_multiply(glow / 255.0));
+        }
+        // the ripple: the tile's outline growing and fading
+        if (0.0..1.4).contains(&cycle) {
+            let t = cycle / 1.4;
+            let e = ease(t) * 34.0;
+            let a = (1.0 - t).powi(2) * 0.55;
+            p.rect_stroke(tile.expand(e), corner + e, egui::Stroke::new(2.0, pal.accent.gamma_multiply(a)), egui::StrokeKind::Middle);
+        }
+        // a soft shadow under the tile
+        for i in 0..6 {
+            let e = i as f32 * 2.0;
+            let sh = tile.translate(vec2(0.0, 6.0 + 3.0 * hop)).expand(e - 3.0);
+            p.rect_filled(sh, corner + e, Color32::from_black_alpha((if pal.dark { 16.0 } else { 7.0 } * alpha) as u8));
+        }
+        p.image(tex.id(), icon, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
+        // the dots: still, or bouncing one after another like a typing indicator
+        let (xs, y, dot_r, col) = crate::icon::DOTS;
+        let col = Color32::from_rgb(col[0], col[1], col[2]).gamma_multiply(alpha);
+        for (i, x) in xs.into_iter().enumerate() {
+            let mut dy = 0.0;
+            if burst {
+                let ph = cycle - 0.3 - i as f32 * 0.14;
+                if ph > 0.0 && ph < 1.8 {
+                    let k = (ph % 0.6) / 0.42;
+                    if k < 1.0 {
+                        dy = (k * std::f32::consts::PI).sin() * 4.0;
+                    }
+                }
+            }
+            p.circle_filled(icon.min + vec2(x, y - dy) * unit, dot_r * unit, col);
+        }
+
+        // text, each line fading in and rising a moment after the last
+        let line = |text: &str, at: f32, delay: f32, size: f32, col: Color32| {
+            let a = fade(delay, 0.4);
+            p.text(pos2(r.center().x, r.center().y + at + 12.0 * (1.0 - a)), Align2::CENTER_CENTER, text, font(size), col.gamma_multiply(a));
+        };
+        let greeting = match Local::now().hour() {
+            5..=11 => "Good morning",
+            12..=16 => "Good afternoon",
+            17..=21 => "Good evening",
+            _ => "Welcome back",
+        };
+        line(greeting, 18.0, 0.18, 30.0, pal.text);
+        line("Pick a chat on the left to start talking.", 56.0, 0.28, 15.0, pal.dim);
+
+        // keyboard hints as little keycaps
+        let a = fade(0.38, 0.4);
+        let hints: [(&[&str], &str); 2] = [(&["Ctrl", "F"], "Search"), (&["Ctrl", "Tab"], "Next chat")];
+        let key_font = font(12.0);
+        let label_font = font(13.0);
+        let mut parts = vec![]; // (galley, is_key, gap after)
+        for (hi, (keys, label)) in hints.iter().enumerate() {
+            for k in keys.iter() {
+                parts.push((p.layout_no_wrap(k.to_string(), key_font.clone(), pal.text.gamma_multiply(a)), true, 4.0));
+            }
+            let gap = if hi + 1 < hints.len() { 28.0 } else { 0.0 };
+            parts.push((p.layout_no_wrap(label.to_string(), label_font.clone(), pal.dim.gamma_multiply(a)), false, gap));
+        }
+        let width = |g: &std::sync::Arc<egui::Galley>, key: bool| g.size().x + if key { 14.0 } else { 2.0 };
+        let total: f32 = parts.iter().map(|(g, k, gap)| width(g, *k) + gap).sum();
+        let mut x = r.center().x - total / 2.0;
+        let y = r.center().y + 104.0 + 10.0 * (1.0 - a);
+        for (g, key, gap) in parts {
+            let w = width(&g, key);
+            if key {
+                let cap = Rect::from_center_size(pos2(x + w / 2.0, y), vec2(w, 24.0));
+                let (face, edge) = if pal.dark { (theme::hex(0x2a3942), theme::hex(0x111b21)) } else { (Color32::WHITE, theme::hex(0xc8cfd4)) };
+                p.rect_filled(cap.translate(vec2(0.0, 2.0)), 6.0, edge.gamma_multiply(a));
+                p.rect_filled(cap, 6.0, face.gamma_multiply(a));
+            }
+            p.galley(pos2(x + (w - g.size().x) / 2.0, y - g.size().y / 2.0), g, pal.text);
+            x += w + gap;
+        }
+
+        let a = fade(0.5, 0.5);
+        p.text(
+            pos2(r.center().x, r.bottom() - 58.0),
             Align2::CENTER_CENTER,
-            "An unofficial, native client for WhatsApp. No browser engine.",
-            font(14.0),
-            pal.dim,
+            "WhatsApp-rs · an unofficial native client, no browser engine",
+            font(12.0),
+            pal.dim.gamma_multiply(a * 0.8),
         );
-        ui.painter().text(
-            pos2(c.x, r.bottom() - 40.0),
+        p.text(
+            pos2(r.center().x, r.bottom() - 36.0),
             Align2::CENTER_CENTER,
             "🔒 Your personal messages are end-to-end encrypted",
             font(13.0),
-            pal.dim,
+            pal.dim.gamma_multiply(a),
         );
+
+        // keep frames coming only while something moves
+        if moving {
+            if s < 1.0 || burst || (0.0..1.4).contains(&cycle) {
+                ctx.request_repaint();
+            } else if self.focused {
+                let next = start + if cycle < 0.0 { 0.0 } else { (((s - start) / period).floor() + 1.0) * period };
+                let next = if s < 60.9 { next.min(60.9) } else { next };
+                let wait = next - s;
+                ctx.request_repaint_after(std::time::Duration::from_secs_f32(wait.max(0.0) * anim_secs(1.0)));
+            }
+        }
     }
 
     fn messages(&mut self, ui: &mut Ui, id: &str, is_group: bool, actions: &mut Vec<Action>) {
@@ -5650,6 +5954,38 @@ fn ease(t: f32) -> f32 {
 /// 0 → 1 over `secs` from when `id` is shown (again: it wasn't drawn the pass before),
 /// eased. Keeps repainting until done.
 fn appear(ctx: &egui::Context, id: Id, secs: f32) -> f32 {
+    let t = (shown_for(ctx, id) / anim_secs(secs)).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    ease(t)
+}
+
+/// A sound key's file (see `Settings::chat_sounds`); None for the Windows sound or none.
+fn sound_file(key: &str) -> Option<PathBuf> {
+    match key {
+        "" | "windows" | "none" => None,
+        _ => match key.strip_prefix("preset:") {
+            Some(id) => crate::sounds::path(id),
+            None => {
+                let p = crate::store::data_dir().join("sounds").join(key);
+                p.exists().then_some(p)
+            }
+        },
+    }
+}
+
+/// Plays a sound key once (to hear a choice).
+fn play_sound_key(key: &str) {
+    match (key, sound_file(key)) {
+        ("none", _) => {}
+        (_, Some(p)) => crate::sys::play_sound(&p),
+        _ => crate::sys::play_default_sound(),
+    }
+}
+
+/// Seconds since `id` was first drawn (counted again from 0 if it wasn't drawn the pass before).
+fn shown_for(ctx: &egui::Context, id: Id) -> f32 {
     let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
     let start = ctx.data_mut(|d| {
@@ -5660,11 +5996,7 @@ fn appear(ctx: &egui::Context, id: Id, secs: f32) -> f32 {
         e.1 = pass;
         e.0
     });
-    let t = ((now - start) as f32 / anim_secs(secs)).clamp(0.0, 1.0);
-    if t < 1.0 {
-        ctx.request_repaint();
-    }
-    ease(t)
+    (now - start) as f32
 }
 
 /// Ease-out with a little overshoot, for things that pop in (badges, reactions, buttons).
@@ -5852,8 +6184,8 @@ fn is_emoji_only(s: &str) -> bool {
 impl crate::backend::App for App {
     fn logic(&mut self, ctx: &egui::Context) {
         let pick = self.sound_pick.lock().unwrap().take();
-        if let Some(p) = pick {
-            self.set_sound(&p);
+        if let Some((chat, p)) = pick {
+            self.set_sound(chat, &p);
         }
         CTX.with(|c| {
             if c.borrow().is_none() {
@@ -6061,6 +6393,12 @@ impl crate::backend::App for App {
         }
         // typing indicators expire
         ctx.request_repaint_after(Duration::from_secs(5));
+    }
+
+    fn on_hide(&mut self) {
+        if !self.demo {
+            self.store.save();
+        }
     }
 
     fn on_exit(&mut self) {

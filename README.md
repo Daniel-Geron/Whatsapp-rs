@@ -67,7 +67,9 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **History sync:** your recent chats and messages come from the phone when you link.
 - **Read receipts** are sent when you open a chat, which opens at an *N unread messages* line when you have a lot to catch up on; read state, pins, mutes and archive status stay in sync with your phone.
 - **Profile pictures** in full quality, fetched as chats scroll into view and cached for two days.
-- **Windows notifications** for new messages while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of six built-in ones (Pop, Ding, Chime, Bubble, Marimba, Soft bell) or your own `.wav` / `.mp3`.
+- **Windows notifications** for new messages while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of six built-in ones (Pop, Ding, Chime, Bubble, Marimba, Soft bell) or your own `.wav` / `.mp3`. Each chat can also have **its own sound**: right-click it → *Notification sound*, or use the chat's info panel.
+- **Background notifications** (optional, ⋯ menu): closing the window keeps the app in the system tray so notifications keep coming, and it starts in the tray when you sign in to Windows. Click the tray icon to reopen it; right-click → *Quit*.
+- **Media volume:** a slider in the ⋯ menu for voice messages, audio and videos, separate from notification sounds.
 - **Online only while you're here:** contacts see you online while the window is in front, and offline 30 seconds after you switch away, so your phone keeps notifying you as usual.
 - **Old media cleans itself up:** videos and files you opened in the app are kept for 30 days after you last opened them (2 GB at most). Your *Downloads* folder is never touched.
 - **Unread count in the window title**, e.g. *(3) WhatsApp* (muted, archived and hidden chats don't count).
@@ -115,8 +117,8 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `avatars\` | profile pictures |
 | `stickers\` | downloaded stickers |
 | `audio\` | voice messages you played or recorded |
-| `settings.json` | theme and notifications |
-| `sounds\`, `preset-sounds\` | your own notification sound, and the built-in ones once used |
+| `settings.json` | theme, notifications, sounds and volume |
+| `sounds\`, `preset-sounds\` | your own notification sounds, and the built-in ones once used |
 
 **Log out** in the ⋯ menu unlinks this computer from your phone and deletes the session and messages. Removing this computer under *Linked devices* on the phone does the same the next time the app connects.
 
@@ -139,7 +141,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `src/media.rs` | image decoding, thumbnails, download paths |
 | `src/audio.rs` | voice messages: microphone recording, Opus encoding and decoding, playback |
 | `src/sounds.rs` | the built-in notification sounds, synthesized in code |
-| `src/sys.rs` | Windows bits: file picker, notifications, single instance |
+| `src/sys.rs` | Windows bits: file picker, notifications, tray icon, start with Windows, single instance |
 | `src/theme.rs` | WhatsApp colors, fonts, egui style |
 | `src/bidi.rs` | right-to-left text layout for egui |
 | `src/backend.rs`, `src/raster.rs` | the winit + softbuffer runner and the CPU rasterizer |
