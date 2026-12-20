@@ -14,6 +14,14 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("bubble", "Bubble"),
     ("marimba", "Marimba"),
     ("bell", "Soft bell"),
+    ("drop", "Drop"),
+    ("blip", "Blip"),
+    ("harp", "Harp"),
+    ("glass", "Glass"),
+    ("knock", "Knock"),
+    ("pluck", "Pluck"),
+    ("sparkle", "Sparkle"),
+    ("whistle", "Whistle"),
 ];
 
 /// The WAV file of a built-in sound, written on first use. None for an unknown id.
@@ -57,6 +65,27 @@ fn glide(out: &mut [f32], start: f32, len: f32, f0: f32, f1: f32, gain: f32) {
     }
 }
 
+/// A plucked string (Karplus-Strong): a burst of noise fed through a short, damped delay line.
+fn pluck(out: &mut [f32], start: f32, freq: f32, gain: f32) {
+    let s0 = (start * RATE as f32) as usize;
+    let n = (RATE as f32 / freq).round() as usize;
+    let mut seed = 0x2545_f491u32; // fixed seed, so the sound is the same every time
+    let mut buf: Vec<f32> = (0..n)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        })
+        .collect();
+    for (i, o) in out.iter_mut().skip(s0).enumerate() {
+        let k = i % n;
+        let y = buf[k];
+        *o += gain * y;
+        buf[k] = 0.996 * 0.5 * (y + buf[(k + 1) % n]);
+    }
+}
+
 fn render(id: &str) -> Option<Vec<f32>> {
     let secs = match id {
         "pop" => 0.15,
@@ -65,6 +94,14 @@ fn render(id: &str) -> Option<Vec<f32>> {
         "bubble" => 0.35,
         "marimba" => 0.8,
         "bell" => 1.6,
+        "drop" => 0.4,
+        "blip" => 0.4,
+        "harp" => 1.3,
+        "glass" => 1.4,
+        "knock" => 0.4,
+        "pluck" => 1.0,
+        "sparkle" => 0.8,
+        "whistle" => 0.45,
         _ => return None,
     };
     let mut s = vec![0.0f32; (secs * RATE as f32) as usize];
@@ -87,6 +124,41 @@ fn render(id: &str) -> Option<Vec<f32>> {
             }
         }
         "bell" => note(&mut s, 0.0, 880.0, 0.5, &[(1.0, 1.0, 2.6), (2.0, 0.3, 4.0), (3.0, 0.12, 6.0), (4.2, 0.05, 9.0)]),
+        "drop" => {
+            glide(&mut s, 0.0, 0.07, 700.0, 2300.0, 0.8);
+            note(&mut s, 0.05, 1760.0, 0.25, &[(1.0, 1.0, 22.0)]);
+        }
+        "blip" => {
+            let beep = [(1.0, 1.0, 28.0), (2.0, 0.1, 40.0)];
+            note(&mut s, 0.0, 1479.98, 0.5, &beep); // F#6
+            note(&mut s, 0.11, 1975.53, 0.5, &beep); // B6
+        }
+        "harp" => {
+            let string = [(1.0, 1.0, 4.0), (2.0, 0.4, 7.0), (3.0, 0.15, 11.0)];
+            for (k, f) in [523.25, 659.25, 783.99, 1046.5].into_iter().enumerate() {
+                note(&mut s, k as f32 * 0.07, f, 0.35, &string); // C5 E5 G5 C6
+            }
+        }
+        "glass" => note(&mut s, 0.0, 2093.0, 0.45, &[(1.0, 1.0, 3.5), (2.32, 0.4, 6.0), (4.25, 0.15, 10.0)]),
+        "knock" => {
+            let wood = [(1.0, 1.0, 35.0), (2.7, 0.5, 50.0), (5.1, 0.2, 80.0)];
+            note(&mut s, 0.0, 240.0, 0.8, &wood);
+            note(&mut s, 0.13, 240.0, 0.8, &wood);
+        }
+        "pluck" => {
+            pluck(&mut s, 0.0, 392.0, 0.6); // G4
+            pluck(&mut s, 0.12, 587.33, 0.5); // D5
+        }
+        "sparkle" => {
+            let tine = [(1.0, 1.0, 10.0), (2.0, 0.2, 18.0)];
+            for (k, f) in [1567.98, 2093.0, 2637.02, 3135.96].into_iter().enumerate() {
+                note(&mut s, k as f32 * 0.05, f, 0.3, &tine); // G6 C7 E7 G7
+            }
+        }
+        "whistle" => {
+            glide(&mut s, 0.0, 0.11, 1100.0, 1700.0, 0.6);
+            glide(&mut s, 0.17, 0.2, 1100.0, 2100.0, 0.6);
+        }
         _ => unreachable!(),
     }
     // normalize to a comfortable level and fade the tail out

@@ -79,11 +79,16 @@ struct Viewer {
     /// The file, once it's on this PC (sent from here, or fetched into the media cache).
     path: Option<PathBuf>,
     error: Option<String>,
+    /// Zoom over the fitted size (1 = fits the window) and how far it's dragged from the middle.
+    zoom: f32,
+    pan: egui::Vec2,
+    /// This pass's mouse wheel (scroll, ctrl/pinch zoom factor), kept from the chat behind.
+    wheel: (f32, f32),
 }
 
 impl Viewer {
     fn new(chat: String, id: String, kind: Kind, name: String) -> Viewer {
-        Viewer { chat, id, kind, name, tex: None, anim: None, video: None, doc: None, path: None, error: None }
+        Viewer { chat, id, kind, name, tex: None, anim: None, video: None, doc: None, path: None, error: None, zoom: 1.0, pan: egui::Vec2::ZERO, wheel: (0.0, 1.0) }
     }
 }
 
@@ -108,6 +113,11 @@ enum Action {
     View(String, String),
     JumpTo(String),
     MarkUnread(String),
+    MarkRead(String),
+    /// A button on a card: (chat, message, its label, what it does).
+    Card(String, String, String, crate::store::CardAct),
+    /// Pin a message for everyone in the chat, or unpin it.
+    PinMsg(String, String, bool),
     Pin(String, bool),
     Hide(String, bool),
     SendSticker(String, String),
@@ -291,6 +301,16 @@ pub struct App {
     side: Side,
     /// The new chat panel's search.
     contact_q: String,
+    /// Searching inside the open chat.
+    find: Option<Find>,
+    /// A menu was open when this frame began: Escape only closes that.
+    menu_open: bool,
+    /// The newest message seen at the bottom of the open chat: (chat, message id).
+    seen: (String, String),
+    /// Where the open chat was scrolled to last frame, and when that last moved.
+    scrolled: (String, f32, Option<Instant>),
+    /// The emoji picker's recent row, as it was when the picker opened.
+    recent_emoji: Vec<String>,
     /// The contact / group info panel is open next to the chat.
     info_open: bool,
     /// The side panel last open (drawn while it slides away).
@@ -309,11 +329,103 @@ enum Side {
 enum Dialog {
     Poll { chat: String, question: String, options: Vec<String>, multi: bool },
     /// Pick people or chats: for a new group, forwarding, or adding members.
-    Pick { kind: Pick, items: Vec<(String, String)>, picked: Vec<String>, q: String, subject: String },
+    Pick(Picker),
     /// "Are you sure?" for blocking, leaving or removing someone.
     Confirm { text: String, button: String, chat: String, act: ChatAct },
     /// Delete a message: for everyone (when still allowed) or for me.
     Delete { chat: String, id: String, everyone: bool },
+}
+
+/// The search bar inside a chat.
+#[derive(Default)]
+struct Find {
+    q: String,
+    /// Messages that match, newest first, and which one is shown.
+    hits: Vec<String>,
+    at: usize,
+    /// What `hits` was worked out for: the search and how many messages there were.
+    done: (String, usize),
+    /// Put the cursor in the box.
+    focus: bool,
+}
+
+/// Where `q` (lowercase) occurs in `text`, as character ranges; a line break matches a space.
+fn find_text(text: &str, q: &str) -> Vec<std::ops::Range<usize>> {
+    let low = |c: char| if c == '\n' { ' ' } else { c.to_lowercase().next().unwrap_or(c) };
+    let hay: Vec<char> = text.chars().map(low).collect();
+    let needle: Vec<char> = q.chars().map(low).collect();
+    let mut v = vec![];
+    let mut i = 0;
+    while !needle.is_empty() && i + needle.len() <= hay.len() {
+        if hay[i..].starts_with(&needle) {
+            v.push(i..i + needle.len());
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    v
+}
+
+/// The state of the dialog that picks people or chats.
+struct Picker {
+    kind: Pick,
+    /// (JID, name); the first `recent` are chats, the rest contacts without one.
+    items: Vec<(String, String)>,
+    recent: usize,
+    picked: Vec<String>,
+    q: String,
+    /// The new group's name.
+    subject: String,
+    /// A message to send along with what's forwarded.
+    note: String,
+    /// The row the arrow keys are on, and whether they moved there since the last pick.
+    cur: usize,
+    moved: bool,
+    /// The search changed: show the list from the top.
+    to_top: bool,
+}
+
+impl Picker {
+    fn new(kind: Pick, items: Vec<(String, String)>, recent: usize) -> Picker {
+        Picker { kind, items, recent, picked: vec![], q: String::new(), subject: String::new(), note: String::new(), cur: 0, moved: false, to_top: false }
+    }
+
+    fn toggle(&mut self, jid: &str) {
+        match self.picked.iter().position(|x| x == jid) {
+            Some(i) => {
+                self.picked.remove(i);
+            }
+            None => self.picked.push(jid.to_string()),
+        }
+    }
+
+    /// Enough is filled in to go ahead.
+    fn ready(&self) -> bool {
+        !self.picked.is_empty() && (!matches!(self.kind, Pick::NewGroup) || !self.subject.trim().is_empty())
+    }
+}
+
+/// Which of `items` match a search (by name or number), as indices. Names with a word that
+/// starts with the search come first; otherwise the order stays.
+fn pick_matches(items: &[(String, String)], q: &str) -> Vec<usize> {
+    let q = q.trim().to_lowercase();
+    if q.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let digits: String = q.chars().filter(|c| c.is_ascii_digit()).collect();
+    let mut v: Vec<(bool, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (jid, name))| {
+            let n = name.to_lowercase();
+            let hit = n.contains(&q) || (digits.len() >= 3 && jid.contains(&digits));
+            let starts = n.starts_with(&q) || n.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(&q));
+            hit.then_some((!starts, i))
+        })
+        .collect();
+    v.sort();
+    v.into_iter().map(|(_, i)| i).collect()
 }
 
 #[derive(Clone)]
@@ -322,6 +434,8 @@ enum Pick {
     /// Forward these (chat, message id).
     Forward(Vec<(String, String)>),
     AddMembers(String),
+    /// Send these people's contact cards to the chat.
+    Contacts(String),
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -350,6 +464,9 @@ struct Settings {
     /// Volume of voice messages, audio and videos (0–1); notification sounds aren't affected.
     #[serde(default = "full")]
     media_volume: f32,
+    /// Emoji picked lately, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_emoji: Vec<String>,
 }
 
 fn full() -> f32 {
@@ -566,8 +683,9 @@ impl App {
                 };
                 HashMap::from([(c.clone(), d.replace(r"\n", "\n"))])
             }
-            _ => HashMap::new(),
+            _ => store.drafts.clone(),
         };
+        let draft_mentions = store.draft_mentions.clone();
         App {
             conn,
             tx,
@@ -625,7 +743,7 @@ impl App {
             previews: HashMap::new(),
             preview_fetching: HashSet::new(),
             preview_loads: (0, 0),
-            draft_mentions: HashMap::new(),
+            draft_mentions,
             mention_sel: 0,
             mention_asked: HashSet::new(),
             link_fetched: Default::default(),
@@ -658,6 +776,11 @@ impl App {
             speed: 1.0,
             recorder: None,
             dialog: None,
+            find: None,
+            menu_open: false,
+            seen: Default::default(),
+            scrolled: Default::default(),
+            recent_emoji: vec![],
             side: Side::Chats,
             contact_q: String::new(),
             info_open: false,
@@ -1230,12 +1353,19 @@ impl App {
     }
 
     fn apply(&mut self, chat: String, item: Item, live: bool) {
-        let chat = self.store.canon(&chat);
+        let raw_chat = chat;
+        let chat = self.store.canon(&raw_chat);
         let is_open = self.open.as_deref() == Some(chat.as_str());
         match item {
             Item::New(mut m) => {
+                // where it really came from: the group member, or the chat itself
+                let raw = if chat.ends_with("@g.us") { m.sender.clone() } else { raw_chat.clone() };
                 if !m.sender.is_empty() {
                     m.sender = self.store.canon(&m.sender);
+                }
+                let shown = if chat.ends_with("@g.us") { &m.sender } else { &chat };
+                if !m.from_me && raw.ends_with("@lid") && raw != *shown {
+                    m.via = raw;
                 }
                 if !m.reactions.is_empty() {
                     for r in &mut m.reactions {
@@ -1249,10 +1379,11 @@ impl App {
                 if let Some(st) = self.early_receipts.remove(&m.id).filter(|_| m.from_me) {
                     m.status = m.status.max(st);
                 }
-                let notify = live && !m.from_me;
+                let notify = live && !m.from_me && !m.waiting;
                 let preview = self.preview(&m);
                 let sender = m.sender.clone();
-                let (id, sender_for_read) = (m.id.clone(), m.sender.clone());
+                let read = read_ref(&m);
+                let id = m.id.clone();
                 let msg_id = id.clone();
                 let c = self.store.chat(&chat);
                 let new = c.upsert(m);
@@ -1260,7 +1391,7 @@ impl App {
                 if new && notify {
                     if is_open && self.focused {
                         if let Some(conn) = &self.conn {
-                            conn.mark_read(chat.clone(), vec![(id, sender_for_read)]);
+                            conn.mark_read(chat.clone(), vec![read]);
                         }
                     } else {
                         c.unread += 1;
@@ -1305,10 +1436,26 @@ impl App {
                     self.wait_for(chat, target.clone(), Item::React { target, who, emoji });
                     return;
                 };
-                let r = &mut self.store.chats.get_mut(&chat).unwrap().messages[i].reactions;
+                let c = self.store.chats.get_mut(&chat).unwrap();
+                let r = &mut c.messages[i].reactions;
                 r.retain(|(w, _)| *w != who && !(who == "me" && *w == me));
                 if !emoji.is_empty() {
-                    r.push((who, emoji));
+                    r.push((who.clone(), emoji.clone()));
+                }
+                let mine = c.messages[i].from_me;
+                self.note_reaction(&chat, &target, &who, &emoji, live);
+                // someone reacted to your message: tell you, like a new message would
+                let c = &self.store.chats[&chat];
+                if live && mine && who != "me" && !emoji.is_empty() && !self.focused && self.settings.notifications && !c.muted(now()) && !c.archived && !c.hidden {
+                    if let Some(body) = self.reaction_line(&chat) {
+                        let cname = self.store.chat_name(c);
+                        let key = self.chat_sound_key(&chat).to_string();
+                        let file = sound_file(&key);
+                        crate::sys::notify(&cname, &body, &chat, file.is_none() && key != "none");
+                        if let Some(p) = file {
+                            crate::sys::play_sound(&p);
+                        }
+                    }
                 }
             }
             Item::Edit { target, text } => {
@@ -1337,6 +1484,9 @@ impl App {
                 self.previews.remove(&key);
                 self.preview_fetching.remove(&key);
             }
+            Item::Pinned(p) => {
+                self.store.chat(&chat).pin(p);
+            }
             Item::Revoke { target } => {
                 if self.store.chats.get(&chat).and_then(|c| c.find(&target)).is_none() {
                     self.wait_for(chat, target.clone(), Item::Revoke { target });
@@ -1348,6 +1498,8 @@ impl App {
                         m.revoked = true;
                         m.text.clear();
                         m.media = None;
+                        m.cards.clear();
+                        m.raw.clear();
                         m.quote = None;
                         m.reactions.clear();
                     }
@@ -1394,6 +1546,8 @@ impl App {
         crate::store::new_session_db();
         Store::wipe();
         self.store = Store::default();
+        self.drafts.clear();
+        self.draft_mentions.clear();
         self.open = None;
         self.avatars.clear();
         self.big_avatar = None;
@@ -1405,7 +1559,27 @@ impl App {
 
     // ------------------------------------------------------------------ actions
 
+    /// Puts unsent drafts into the store, so they're still there after a restart.
+    fn keep_drafts(&mut self) {
+        // (a message being edited isn't a draft)
+        let editing = self.editing.as_ref().map(|(c, _)| c.as_str());
+        let keep: HashMap<String, String> =
+            self.drafts.iter().filter(|(c, d)| !d.trim().is_empty() && editing != Some(c.as_str())).map(|(c, d)| (c.clone(), d.clone())).collect();
+        if keep != self.store.drafts {
+            self.store.draft_mentions = self.draft_mentions.iter().filter(|(c, _)| keep.contains_key(*c)).map(|(c, v)| (c.clone(), v.clone())).collect();
+            self.store.drafts = keep;
+            self.store.dirty = true;
+        }
+    }
+
     fn open_chat(&mut self, id: String) {
+        // leaving a half-made edit drops it, or its text would be sent as a new message later
+        if let Some((c, _)) = self.editing.take_if(|(c, _)| *c != id) {
+            self.drafts.remove(&c);
+        }
+        if self.open.as_deref() != Some(id.as_str()) {
+            self.find = None;
+        }
         self.store.chat(&id);
         if let Some((c, at)) = &self.typing_sent {
             if *c != id {
@@ -1423,7 +1597,9 @@ impl App {
         self.stick_bottom = true;
         self.shown = 120;
         self.reply_to = None;
-        self.editing = None;
+        if self.editing.take().is_some() {
+            self.drafts.remove(&id);
+        }
         self.emoji_open = false;
         self.focus_composer = true;
         self.thumbs.clear();
@@ -1443,16 +1619,17 @@ impl App {
     }
 
     /// Window-wide keys: Ctrl+Tab / Ctrl+Shift+Tab (also Ctrl+PageDown / PageUp) go to the
-    /// next or previous chat in the list, Ctrl+F searches.
+    /// next or previous chat in the list, Ctrl+F searches in the open chat (or everywhere
+    /// when none is open), Ctrl+Shift+F everywhere.
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         if self.dialog.is_some() || self.viewer.is_some() || self.attach.is_some() {
             return;
         }
-        let (prev, next, find) = ctx.input_mut(|i| {
+        let (prev, next, all, find) = ctx.input_mut(|i| {
             let shift = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
             let prev = i.consume_key(shift, Key::Tab) || i.consume_key(egui::Modifiers::CTRL, Key::PageUp);
             let next = i.consume_key(egui::Modifiers::CTRL, Key::Tab) || i.consume_key(egui::Modifiers::CTRL, Key::PageDown);
-            (prev, next, i.consume_key(egui::Modifiers::CTRL, Key::F))
+            (prev, next, i.consume_key(shift, Key::F), i.consume_key(egui::Modifiers::CTRL, Key::F))
         });
         if prev || next {
             let list = self.visible_chats();
@@ -1466,25 +1643,49 @@ impl App {
                 actions.push(Action::Open(list[i].clone()));
             }
         }
-        if find {
+        if find && self.open.is_some() {
+            self.find.get_or_insert_with(Find::default).focus = true;
+        } else if find || all {
+            self.side = Side::Chats;
             ctx.memory_mut(|m| m.request_focus(Id::new(("bidi_edit", "search"))));
+        }
+    }
+
+    /// Marks a chat read without opening it.
+    fn mark_chat_read(&mut self, id: String) {
+        let Some(c) = self.store.chats.get(&id) else { return };
+        let n = c.unread as usize;
+        let msgs: Vec<&Msg> = c.messages.iter().rev().filter(|m| !m.from_me).take(n.clamp(1, 200)).collect();
+        let v = read_refs(&self.store, &id, &msgs);
+        let c = self.store.chats.get_mut(&id).unwrap();
+        let (was_marked, last) = (c.marked_unread, last_ref(c));
+        c.unread = 0;
+        c.marked_unread = false;
+        self.store.dirty = true;
+        if let Some(conn) = &self.conn {
+            if was_marked {
+                conn.chat_act(id.clone(), ChatAct::MarkRead { read: true, last });
+            }
+            conn.mark_read(id, v);
         }
     }
 
     /// Sends read receipts for the open chat's unread messages.
     fn mark_open_read(&mut self) {
         let Some(id) = self.open.clone() else { return };
-        let Some(c) = self.store.chats.get_mut(&id) else { return };
+        let Some(c) = self.store.chats.get(&id) else { return };
         if c.unread == 0 && !c.marked_unread {
             return;
         }
         let n = c.unread.max(1) as usize;
-        let ids: Vec<(String, String)> =
-            c.messages.iter().rev().filter(|m| !m.from_me).take(n.min(200)).map(|m| (m.id.clone(), m.sender.clone())).collect();
+        let msgs: Vec<&Msg> = c.messages.iter().rev().filter(|m| !m.from_me).take(n.min(200)).collect();
+        let ids = read_refs(&self.store, &id, &msgs);
+        let first = msgs.last().map(|m| m.id.clone());
+        let c = self.store.chats.get_mut(&id).unwrap();
         let was_marked = c.marked_unread;
         let last = last_ref(c);
         if c.unread > 0 {
-            if let Some((first, _)) = ids.last() {
+            if let Some(first) = first {
                 self.unread_mark = Some((id.clone(), first.clone(), c.unread));
             }
         }
@@ -1670,6 +1871,7 @@ impl App {
                 }
                 let (from_me, sender) = (m.from_me, m.sender.clone());
                 self.store.dirty = true;
+                self.note_reaction(&c, &id, "me", &emoji, true);
                 if let Some(conn) = &self.conn {
                     conn.react(c, id, sender, from_me, emoji);
                 }
@@ -1850,6 +2052,51 @@ impl App {
                 }
                 self.notice(if on { "Chat hidden. Find it in ⋯ → Hidden chats." } else { "Chat is back in the list." });
             }
+            Action::MarkRead(c) => self.mark_chat_read(c),
+            Action::Card(c, id, label, act) => {
+                use crate::store::CardAct as A;
+                match act {
+                    A::Open(url) => links::open(&url),
+                    A::Chat(j) => {
+                        let j = self.store.canon(&j);
+                        self.run(ctx, Action::Open(j));
+                    }
+                    A::Copy(t) => {
+                        ctx.copy_text(t);
+                        self.notice("Copied");
+                    }
+                    A::Reply => {
+                        // ready to send, rather than sent by a stray click
+                        self.drafts.insert(c.clone(), label);
+                        self.run(ctx, Action::Reply(c, id));
+                    }
+                    A::Join { group, code, expires } => {
+                        let Some(m) = self.store.chats.get(&c).and_then(|ch| ch.find(&id).map(|i| &ch.messages[i])) else { return };
+                        if m.from_me {
+                            self.notice("That's an invitation you sent.");
+                        } else if expires > 0 && expires < now() {
+                            self.notice("That invitation has expired.");
+                        } else if self.store.chats.get(&group).is_some_and(|g| !g.messages.is_empty()) {
+                            self.run(ctx, Action::Open(group));
+                        } else {
+                            let admin = [&m.via, &m.sender].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_else(|| c.clone());
+                            let name = m.cards.first().map_or("this group", |k| k.title.as_str());
+                            let text = format!("Join \"{name}\"? Its members will see your name and number.");
+                            self.run(ctx, Action::Ask(group, text, "Join group".into(), ChatAct::Join { code, expires, admin }));
+                        }
+                    }
+                }
+            }
+            Action::PinMsg(c, id, on) => {
+                let Some(ch) = self.store.chats.get_mut(&c) else { return };
+                let Some(i) = ch.find(&id) else { return };
+                let act = ChatAct::PinMsg { id: id.clone(), sender: ch.messages[i].sender.clone(), from_me: ch.messages[i].from_me, on };
+                ch.pin(crate::store::PinnedMsg { id, ts: now(), until: if on { now() + 7 * 86400 } else { 0 } });
+                self.store.dirty = true;
+                if let Some(conn) = &self.conn {
+                    conn.chat_act(c, act);
+                }
+            }
             Action::MarkUnread(c) => {
                 if let Some(ch) = self.store.chats.get_mut(&c) {
                     ch.marked_unread = true;
@@ -1984,8 +2231,13 @@ impl App {
                 }
             }
             Action::Forward(c, id) => {
-                let items = self.chat_choices();
-                self.dialog = Some(Dialog::Pick { kind: Pick::Forward(vec![(c, id)]), items, picked: vec![], q: String::new(), subject: String::new() });
+                let msgs = vec![(c, id)];
+                if self.forward_payload(&msgs).is_empty() {
+                    self.notice("That message can't be forwarded.");
+                    return;
+                }
+                let (items, recent) = self.chat_choices();
+                self.dialog = Some(Dialog::Pick(Picker::new(Pick::Forward(msgs), items, recent)));
             }
             Action::MovePin(c, up) => {
                 let pinned: Vec<String> = self.visible_chats().into_iter().filter(|id| self.store.chats[id].pin_ts() > 0).collect();
@@ -2696,21 +2948,8 @@ impl App {
                 ui.close();
                 let ids: Vec<String> = self.store.chats.iter().filter(|(_, c)| (c.unread > 0 || c.marked_unread) && !c.hidden).map(|(k, _)| k.clone()).collect();
                 for id in ids {
-                    let c = self.store.chats.get_mut(&id).unwrap();
-                    let n = c.unread.max(1) as usize;
-                    let v: Vec<(String, String)> =
-                        c.messages.iter().rev().filter(|m| !m.from_me).take(n.min(100)).map(|m| (m.id.clone(), m.sender.clone())).collect();
-                    let (was_marked, last) = (c.marked_unread, last_ref(c));
-                    c.unread = 0;
-                    c.marked_unread = false;
-                    if let Some(conn) = &self.conn {
-                        if was_marked {
-                            conn.chat_act(id.clone(), ChatAct::MarkRead { read: true, last });
-                        }
-                        conn.mark_read(id, v);
-                    }
+                    self.mark_chat_read(id);
                 }
-                self.store.dirty = true;
             }
             ui.separator();
             ui.label(egui::RichText::new("Theme").font(font(12.5)).color(pal.dim));
@@ -2734,8 +2973,9 @@ impl App {
                     changed = true;
                 }
             }
-            ui.label(egui::RichText::new("Notification sound").font(font(12.5)).color(pal.dim));
-            let mut choices: Vec<(String, String)> = vec![(String::new(), "Windows default".into())];
+            let current = self.sound_label(&self.settings.sound);
+            sound_submenu(ui, format!("Notification sound   ·   {current}"), |ui| {
+            let mut choices: Vec<(String, String)> = vec![(String::new(), "Windows sound".into())];
             choices.extend(crate::sounds::PRESETS.iter().map(|(id, n)| (format!("preset:{id}"), n.to_string())));
             if self.own_sound().is_some() {
                 let c = &self.settings.custom;
@@ -2751,16 +2991,11 @@ impl App {
                     }
                 }
             }
-            ui.horizontal(|ui| {
-                if ui.button("Your own…").on_hover_text("Pick a .wav or .mp3 to play for new messages").clicked() {
-                    self.pick_sound(ui.ctx(), None);
-                }
-                if ui.button("▶ Play").clicked() {
-                    match self.custom_sound() {
-                        Some(p) => crate::sys::play_sound(&p),
-                        None => crate::sys::play_default_sound(),
-                    }
-                }
+            ui.separator();
+            if ui.button("Your own…").on_hover_text("Pick a .wav or .mp3 to play for new messages").clicked() {
+                self.pick_sound(ui.ctx(), None);
+                ui.close();
+            }
             });
             ui.separator();
             ui.label(egui::RichText::new("Voice messages and videos").font(font(12.5)).color(pal.dim));
@@ -2825,7 +3060,7 @@ impl App {
         let sb = Rect::from_min_size(pos2(rect.left() + 14.0, head.bottom() + 2.0), vec2(rect.width() - 28.0, 38.0));
         ui.painter().rect_filled(sb, 19.0, pal.field);
         ui.painter().text(pos2(sb.left() + 20.0, sb.center().y), Align2::CENTER_CENTER, icon::SEARCH, font(14.0), pal.dim);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sb.left() + 40.0, sb.top() + 4.0), pos2(sb.right() - 30.0, sb.bottom() - 4.0))));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sb.left() + 40.0, sb.top() + 7.0), pos2(sb.right() - 30.0, sb.bottom() - 2.0))));
         let (r, _) = bidi::text_edit(&mut child, &mut self.search, font(15.0), false, "search", |t| {
             t.frame(egui::Frame::NONE).hint_text("Search or start a new chat").desired_width(f32::INFINITY).margin(vec2(0.0, 5.0))
         });
@@ -3169,6 +3404,19 @@ impl App {
         if let Some((who, _)) = typing {
             let t = if is_group { format!("{} is typing…", self.store.person_name(&who).trim_start_matches("~ ")) } else { "typing…".to_string() };
             p.text(pos2(x, y2), Align2::LEFT_CENTER, t, font(14.0), theme::hex(0x25d366));
+        } else if let Some(d) = self.drafts.get(id).filter(|d| !selected && !d.trim().is_empty()) {
+            let col = theme::hex(if pal.dark { 0x25d366 } else { 0x008069 });
+            let g = p.layout_no_wrap("Draft:".into(), font(14.0), col);
+            let gw = g.size().x + 5.0;
+            p.galley(pos2(x, y2 - g.size().y / 2.0), g, col);
+            let text = d.split_whitespace().collect::<Vec<_>>().join(" ");
+            let g = bidi::galley(p, &text, font(14.0), pal.dim, (avail - gw).max(10.0), 1);
+            let gy = y2 - g.size().y / 2.0;
+            put(p, g, x + gw, gy, pal.dim);
+        } else if let Some(line) = self.reaction_line(id) {
+            let g = bidi::galley(p, &line, font(14.0), pal.dim, avail, 1);
+            let gy = y2 - g.size().y / 2.0;
+            put(p, g, x, gy, pal.dim);
         } else if let Some(m) = last {
             if m.from_me && !m.revoked && m.kind != Kind::System {
                 let (t, c) = tick(m.status, pal);
@@ -3214,13 +3462,17 @@ impl App {
             if can_down && ui.button("Move down").clicked() {
                 actions.push(Action::MovePin(id_s.clone(), false));
             }
-            if ui.button("Mark as unread").clicked() {
+            if unread {
+                if ui.button("Mark as read").clicked() {
+                    actions.push(Action::MarkRead(id_s.clone()));
+                }
+            } else if ui.button("Mark as unread").clicked() {
                 actions.push(Action::MarkUnread(id_s.clone()));
             }
             if ui.button(if muted { "Unmute notifications" } else { "Mute notifications" }).clicked() {
                 actions.push(Action::Mute(id_s.clone(), !muted));
             }
-            ui.menu_button("Notification sound", |ui| me.chat_sound_menu(ui, &id_s, actions));
+            sound_submenu(ui, "Notification sound", |ui| me.chat_sound_menu(ui, &id_s, actions));
             if ui.button(if archived { "Unarchive chat" } else { "Archive chat" }).clicked() {
                 actions.push(Action::Archive(id_s.clone(), !archived));
             }
@@ -3315,6 +3567,55 @@ impl App {
         if hr.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if is_group { "Group info" } else { "Contact info" }).clicked() {
             actions.push(Action::Info(id.clone()));
         }
+        let fb = Rect::from_center_size(pos2(head.right() - 36.0, head.center().y), vec2(40.0, 40.0));
+        let fr = ui.interact(fb, Id::new("find-btn"), Sense::click());
+        let t = ease(ui.ctx().animate_bool_with_time(Id::new("find-btn-hl"), fr.hovered() || self.find.is_some(), anim_secs(0.12)));
+        hover_circle_t(ui, &fr, fb.center(), 20.0, pal.selected, t);
+        ui.painter().text(fb.center(), Align2::CENTER_CENTER, icon::SEARCH, font(16.0), pal.dim);
+        if fr.on_hover_text("Search in this chat (Ctrl+F)").clicked() {
+            self.find = if self.find.is_some() { None } else { Some(Find { focus: true, ..Default::default() }) };
+        }
+        // the search bar slides out from under the header
+        let ft = ease(ui.ctx().animate_bool_with_time(Id::new(("find-bar", &id)), self.find.is_some(), anim_secs(0.16)));
+        let find_h = (52.0 * ft).round();
+        if find_h > 0.0 {
+            let bar = Rect::from_min_size(pos2(head.left(), head.bottom() + 1.0), vec2(head.width(), find_h));
+            self.find_bar(ui, bar, &id, actions);
+        }
+
+        // messages pinned for everyone: a click goes to the last one, then the one before
+        let pins = self.store.chats[&id].pinned_now(now());
+        let pin_h = if pins.is_empty() { 0.0 } else { 46.0 };
+        if !pins.is_empty() {
+            // a new pin starts over, so it is the one shown
+            let pin_at = Id::new(("pin-at", &id, pins.last()));
+            let at = ui.ctx().data(|d| d.get_temp::<usize>(pin_at)).unwrap_or(0) % pins.len();
+            let pid = pins[pins.len() - 1 - at].clone();
+            let r = Rect::from_min_size(pos2(head.left(), head.bottom() + 1.0 + find_h), vec2(head.width(), pin_h));
+            let resp = ui.interact(r, Id::new("pin-bar"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(r, 0.0, pal.header);
+            hover_rect(ui, &resp, r, 0.0, pal.selected);
+            // one mark per pinned message, the shown one lit
+            let step = (pin_h - 16.0) / pins.len() as f32;
+            for i in 0..pins.len() {
+                let m = Rect::from_min_size(pos2(r.left() + 14.0, r.top() + 8.0 + step * i as f32), vec2(3.0, step - 2.0));
+                ui.painter().rect_filled(m, 1.5, if i == pins.len() - 1 - at { pal.accent } else { pal.dim.gamma_multiply(0.4) });
+            }
+            let p = ui.painter();
+            p.text(pos2(r.left() + 36.0, r.center().y), Align2::CENTER_CENTER, icon::PIN, font(14.0), pal.dim);
+            let c = &self.store.chats[&id];
+            if let Some(m) = c.find(&pid).map(|i| &c.messages[i]) {
+                let who = if m.from_me { "You".to_string() } else { self.store.person_name(if m.sender.is_empty() { &id } else { &m.sender }).trim_start_matches("~ ").to_string() };
+                let g = bidi::galley(p, &format!("{who}: {}", self.preview(m)), font(14.0), pal.text, r.width() - 76.0, 1);
+                let gy = r.center().y - g.size().y / 2.0;
+                put(p, g, r.left() + 56.0, gy, pal.text);
+            }
+            p.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, pal.line));
+            if resp.clicked() {
+                actions.push(Action::JumpTo(pid));
+                ui.ctx().data_mut(|d| d.insert_temp(pin_at, at + 1));
+            }
+        }
 
         // composer (bottom up)
         self.fetch_draft_link(ui.ctx(), &id);
@@ -3324,7 +3625,7 @@ impl App {
         let draft_lines = if self.drafts.get(&id).is_some_and(|d| !d.is_empty()) { self.composer_rows.clamp(1, 6) } else { 1 };
         let comp_h = 62.0 + (draft_lines as f32 - 1.0) * 20.0;
         let comp = Rect::from_min_max(pos2(rect.left(), rect.bottom() - comp_h - extra), rect.max);
-        let msgs = Rect::from_min_max(pos2(rect.left(), head.bottom() + 1.0), pos2(rect.right(), comp.top()));
+        let msgs = Rect::from_min_max(pos2(rect.left(), head.bottom() + 1.0 + find_h + pin_h), pos2(rect.right(), comp.top()));
         ui.painter().rect_filled(msgs, 0.0, pal.chat_bg);
         self.draw_wallpaper(ui, msgs);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(msgs));
@@ -3339,6 +3640,101 @@ impl App {
             shift_shapes(ui.ctx(), layer, from, to, vec2(0.0, 18.0 * (1.0 - t)));
         }
         self.composer(ui, comp, &id, actions);
+    }
+
+    /// The search bar under the chat's header: Enter goes to the next older match,
+    /// Shift+Enter to the newer one, Escape closes it.
+    fn find_bar(&mut self, ui: &mut Ui, r: Rect, chat: &str, actions: &mut Vec<Action>) {
+        let pal = self.pal;
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt("find-bar"));
+        ui.set_clip_rect(ui.clip_rect().intersect(r));
+        ui.painter().rect_filled(r, 0.0, pal.header);
+        let Some(mut f) = self.find.take() else { return };
+        let top_layer = self.dialog.is_none() && self.viewer.is_none() && self.attach.is_none() && !self.menu_open;
+        let id = Id::new(("bidi_edit", "find"));
+        let (mut older, mut newer) = (false, false);
+        if top_layer {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                self.focus_composer = true;
+                return;
+            }
+            if ui.memory(|m| m.has_focus(id)) {
+                ui.input_mut(|i| {
+                    newer = i.consume_key(egui::Modifiers::SHIFT, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
+                    older = i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
+                });
+            }
+        }
+        // (from the bottom, so it comes out from under the header)
+        let cy = r.bottom() - 26.0;
+        let button = |ui: &mut Ui, x: f32, ic: &str, salt: &str, tip: &str, on: bool| {
+            let b = Rect::from_center_size(pos2(x, cy), vec2(34.0, 34.0));
+            let resp = ui.interact(b, Id::new(("find", salt)), if on { Sense::click() } else { Sense::hover() });
+            if on {
+                hover_circle(ui, &resp, b.center(), 17.0, pal.selected);
+            }
+            ui.painter().text(b.center(), Align2::CENTER_CENTER, ic, font(13.0), if on { pal.dim } else { pal.dim.gamma_multiply(0.4) });
+            resp.on_hover_text(tip).clicked()
+        };
+        let many = f.hits.len() > 1;
+        let close = button(&mut ui, r.right() - 36.0, icon::CLOSE, "x", "Close (Esc)", true);
+        newer |= button(&mut ui, r.right() - 72.0, icon::DOWN, "down", "Newer (Shift+Enter)", many);
+        older |= button(&mut ui, r.right() - 108.0, icon::UP, "up", "Older (Enter)", many);
+        let field = Rect::from_min_max(pos2(r.left() + 16.0, cy - 18.0), pos2(r.right() - 132.0, cy + 18.0));
+        ui.painter().rect_filled(field, 18.0, if pal.dark { theme::hex(0x2a3942) } else { Color32::WHITE });
+        ui.painter().text(pos2(field.left() + 20.0, cy), Align2::CENTER_CENTER, icon::SEARCH, font(13.5), pal.dim);
+        // "2 of 14" at the end of the box
+        let count = if f.q.trim().is_empty() {
+            String::new()
+        } else if f.hits.is_empty() {
+            "No messages".to_string()
+        } else {
+            format!("{} of {}", f.at + 1, f.hits.len())
+        };
+        let cg = ui.painter().layout_no_wrap(count, font(12.5), pal.dim);
+        let cw = cg.size().x;
+        ui.painter().galley(pos2(field.right() - 14.0 - cw, cy - cg.size().y / 2.0), cg, pal.dim);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(field.left() + 40.0, field.top() + 6.0), pos2(field.right() - 24.0 - cw, field.bottom() - 2.0))));
+        let (te, _) = bidi::text_edit(&mut child, &mut f.q, font(15.0), false, "find", |t| {
+            t.frame(egui::Frame::NONE).hint_text("Search in this chat").desired_width(f32::INFINITY).margin(vec2(0.0, 5.0))
+        });
+        if std::mem::take(&mut f.focus) {
+            te.request_focus();
+        }
+        let q = f.q.trim().to_lowercase();
+        let total = self.store.chats.get(chat).map_or(0, |c| c.messages.len());
+        if f.done != (q.clone(), total) {
+            let typed = f.done.0 != q;
+            let cur = f.hits.get(f.at).cloned();
+            f.hits = match self.store.chats.get(chat) {
+                Some(c) if !q.is_empty() => c
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter(|m| !m.revoked && m.kind != Kind::System)
+                    .filter(|m| m.text.to_lowercase().contains(&q) || m.media.as_ref().is_some_and(|md| md.file_name.to_lowercase().contains(&q)))
+                    .map(|m| m.id.clone())
+                    .collect(),
+                _ => vec![],
+            };
+            // a message that just came in doesn't move you off the match you're at
+            f.at = if typed { 0 } else { cur.and_then(|c| f.hits.iter().position(|h| *h == c)).unwrap_or(0) };
+            f.done = (q, total);
+            if let Some(h) = f.hits.first().filter(|_| typed) {
+                actions.push(Action::JumpTo(h.clone()));
+            }
+            ui.ctx().request_repaint();
+        } else if (older || newer) && !f.hits.is_empty() {
+            let n = f.hits.len();
+            f.at = if older { (f.at + 1) % n } else { (f.at + n - 1) % n };
+            actions.push(Action::JumpTo(f.hits[f.at].clone()));
+            te.request_focus();
+        }
+        if close {
+            self.focus_composer = true;
+        } else {
+            self.find = Some(f);
+        }
     }
 
     /// Fetches the info panel's data (or makes some up in the demo).
@@ -3367,8 +3763,8 @@ impl App {
         }
     }
 
-    /// Chats and contacts to pick from (forwarding): recent chats first.
-    fn chat_choices(&self) -> Vec<(String, String)> {
+    /// Chats and contacts to pick from (forwarding): recent chats first, and how many those are.
+    fn chat_choices(&self) -> (Vec<(String, String)>, usize) {
         let mut v: Vec<(String, String)> = self
             .store
             .sorted_ids()
@@ -3379,12 +3775,10 @@ impl App {
                 (id, n)
             })
             .collect();
-        for (jid, name) in self.contact_list("") {
-            if !v.iter().any(|(j, _)| *j == jid) {
-                v.push((jid, name));
-            }
-        }
-        v
+        let recent = v.len();
+        let have: HashSet<String> = v.iter().map(|(j, _)| j.clone()).collect();
+        v.extend(self.contact_list("").into_iter().filter(|(j, _)| !have.contains(j)));
+        (v, recent)
     }
 
     /// Your contacts (by name), filtered by a search.
@@ -3405,7 +3799,7 @@ impl App {
 
     fn new_group(&mut self) {
         let items = self.contact_list("");
-        self.dialog = Some(Dialog::Pick { kind: Pick::NewGroup, items, picked: vec![], q: String::new(), subject: String::new() });
+        self.dialog = Some(Dialog::Pick(Picker::new(Pick::NewGroup, items, 0)));
     }
 
     /// The new chat and starred messages panels (in place of the chat list).
@@ -3419,7 +3813,7 @@ impl App {
         ui.painter().text(b.center(), Align2::CENTER_CENTER, icon::BACK, font(16.0), pal.text);
         let title = if self.side == Side::NewChat { "New chat" } else { "Starred messages" };
         ui.painter().text(pos2(head.left() + 60.0, head.center().y), Align2::LEFT_CENTER, title, bold(19.0), pal.text);
-        if r.clicked() || (self.dialog.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))) {
+        if r.clicked() || (self.dialog.is_none() && !self.menu_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))) {
             self.side = Side::Chats;
             return;
         }
@@ -3448,7 +3842,7 @@ impl App {
         let sb = Rect::from_min_size(pos2(rect.left() + 14.0, head.bottom() + 2.0), vec2(rect.width() - 28.0, 38.0));
         ui.painter().rect_filled(sb, 19.0, pal.field);
         ui.painter().text(pos2(sb.left() + 20.0, sb.center().y), Align2::CENTER_CENTER, icon::SEARCH, font(14.0), pal.dim);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sb.left() + 40.0, sb.top() + 4.0), pos2(sb.right() - 14.0, sb.bottom() - 4.0))));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(sb.left() + 40.0, sb.top() + 7.0), pos2(sb.right() - 14.0, sb.bottom() - 2.0))));
         let (sr, _) = bidi::text_edit(&mut child, &mut self.contact_q, font(15.0), false, "contact-search", |t| {
             t.frame(egui::Frame::NONE).hint_text("Search name or number").desired_width(f32::INFINITY).margin(vec2(0.0, 5.0))
         });
@@ -3632,7 +4026,10 @@ impl App {
             };
             let sr = info_row(ui, pal, icon::BELL, &format!("Notification sound   ·   {sound}"), pal.text);
             let me = &*self;
-            egui::Popup::menu(&sr).show(|ui| me.chat_sound_menu(ui, chat, actions));
+            // stays open after a pick, so the sounds can be tried one after another
+            egui::Popup::menu(&sr)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| me.chat_sound_menu(ui, chat, actions));
             let eph_label = |s: u32| match s {
                 0 => "Off",
                 86400 => "24 hours",
@@ -3655,7 +4052,7 @@ impl App {
                 if me_admin && info_row(ui, pal, icon::ADD_PERSON, "Add member", pal.accent).clicked() {
                     let have: Vec<String> = i.members.iter().map(|(m, _)| m.clone()).collect();
                     let items = self.contact_list("").into_iter().filter(|(j, _)| !have.contains(j)).collect();
-                    self.dialog = Some(Dialog::Pick { kind: Pick::AddMembers(chat_s.clone()), items, picked: vec![], q: String::new(), subject: String::new() });
+                    self.dialog = Some(Dialog::Pick(Picker::new(Pick::AddMembers(chat_s.clone()), items, 0)));
                 }
                 let mut members = i.members.clone();
                 members.sort_by_key(|(m, a)| (!self.store.is_me(m), !a, self.store.person_name(m).to_lowercase()));
@@ -3909,6 +4306,8 @@ impl App {
         } else if let Some(y) = pending {
             sa = sa.vertical_scroll_offset(y);
         }
+        // where the date separators are in the content
+        let mut days: Vec<f32> = Vec::new();
         // where each message is in the content: (id, top, height)
         let mut ys: Vec<(String, f32, f32)> = Vec::new();
         // A new message (up to 3 at once; more is a reload) first makes room, the chat sliding
@@ -3964,6 +4363,7 @@ impl App {
                     prev_day = d;
                     prev_sender = None;
                     ui.add_space(8.0);
+                    days.push(ui.cursor().top() - top);
                     ui.vertical_centered(|ui| {
                         let t = fmt_day(m.ts);
                         let g = ui.painter().layout_no_wrap(t, font(12.5), pal.dim);
@@ -4070,6 +4470,48 @@ impl App {
         self.anchor = ys.iter().find(|(_, y, mh)| y + mh > shown_at).map(|(m, y, _)| (id.to_string(), m.clone(), *y));
         let at_bottom = if fix.is_some() { shown_at + view_h >= h - 40.0 } else { at_bottom };
         self.at_bottom = at_bottom;
+        // the day you're looking at, on top while scrolling
+        if self.scrolled.0 != id {
+            self.scrolled = (id.to_string(), shown_at, None);
+        } else if (self.scrolled.1 - shown_at).abs() > 0.5 {
+            let moved = fix.is_none() && pending.is_none() && !stick && !at_bottom;
+            self.scrolled.1 = shown_at;
+            if moved {
+                self.scrolled.2 = Some(Instant::now());
+            }
+        }
+        let recent = self.scrolled.2.is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
+        let dt = ease(ui.ctx().animate_bool_with_time(Id::new(("day-pill", id)), recent && !at_bottom, anim_secs(0.2)));
+        if recent {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        // (not on top of the real separator passing by)
+        if dt > 0.0 && !days.iter().any(|y| (-32.0..44.0).contains(&(y - shown_at))) {
+            let ts = self.anchor.as_ref().and_then(|(_, a, _)| self.store.chats[id].messages.iter().rev().find(|m| m.id == *a)).map(|m| m.ts);
+            if let Some(ts) = ts {
+                let p = ui.painter().with_clip_rect(out.inner_rect);
+                let g = p.layout_no_wrap(fmt_day(ts), font(12.5), pal.dim);
+                let r = Rect::from_center_size(pos2(out.inner_rect.center().x, out.inner_rect.top() + 24.0), g.size() + vec2(24.0, 12.0));
+                p.rect_filled(r.translate(vec2(0.0, 1.0)), 8.0, Color32::from_black_alpha((40.0 * dt) as u8));
+                p.rect_filled(r, 8.0, pal.system.gamma_multiply(dt));
+                p.galley_with_override_text_color(r.min + vec2(12.0, 6.0), g, pal.dim.gamma_multiply(dt));
+            }
+        }
+        // messages that came in below while reading further up
+        let below = {
+            let list = &self.store.chats[id].messages;
+            if at_bottom || self.seen.0 != id {
+                let last = list.last().map(|m| m.id.as_str()).unwrap_or_default();
+                if self.seen.0 != id || self.seen.1 != last {
+                    self.seen = (id.to_string(), last.to_string());
+                }
+                0
+            } else if list.iter().any(|m| m.id == self.seen.1) {
+                list.iter().rev().take_while(|m| m.id != self.seen.1).filter(|m| !m.from_me && m.kind != Kind::System).count()
+            } else {
+                0
+            }
+        };
         // the jump-to-bottom button pops up from below and sinks away again
         let tb = ui.ctx().animate_bool_with_time(Id::new(("to-bottom-anim", id)), !at_bottom, anim_secs(0.2));
         if tb > 0.0 {
@@ -4082,6 +4524,12 @@ impl App {
             ui.painter().circle_filled(c + vec2(0.0, 1.5), 21.0 * k, Color32::from_black_alpha((40.0 * ease(tb)) as u8));
             ui.painter().circle_filled(c, 21.0 * k, col.gamma_multiply(ease(tb)));
             ui.painter().text(c, Align2::CENTER_CENTER, icon::DOWN, font((15.0 * k).max(1.0)), pal.dim.gamma_multiply(ease(tb)));
+            if below > 0 {
+                let g = ui.painter().layout_no_wrap(below.min(999).to_string(), bold(12.0), pal.on_accent);
+                let b = Rect::from_center_size(c - vec2(0.0, 21.0), vec2((g.size().x + 10.0).max(20.0), 20.0));
+                ui.painter().rect_filled(b, 10.0, theme::hex(0x25d366));
+                ui.painter().galley(b.center() - g.size() / 2.0, g, pal.on_accent);
+            }
             if resp.clicked() && !at_bottom {
                 self.stick_bottom = true;
             }
@@ -4126,9 +4574,12 @@ impl App {
             if m.from_me { "🚫 You deleted this message".to_string() } else { "🚫 This message was deleted".to_string() }
         } else if let Some(pl) = &m.poll {
             pl.question.clone()
+        } else if m.text_in_card {
+            String::new()
         } else {
             m.text.clone()
         };
+        let cards = self.measure_cards(ui, chat, m, inner_max);
         let poll = if revoked { None } else { m.poll.clone() };
         let body_font = if poll.is_some() {
             bold(15.0)
@@ -4248,9 +4699,16 @@ impl App {
             content_w = content_w.max(inner_max.min(300.0));
             h += poll_h;
         }
+        if !cards.is_empty() {
+            meta_inline = false;
+            for c in &cards {
+                content_w = content_w.max(c.w);
+                h += c.h + 6.0;
+            }
+        }
         let sticker_bare = m.kind == Kind::Sticker && quote.is_none() && name_g.is_none();
         if !meta_inline {
-            if media.is_some() && body_g.is_none() && is_visual {
+            if media.is_some() && body_g.is_none() && is_visual && cards.is_empty() {
                 // time sits on top of the picture
             } else {
                 h += 16.0;
@@ -4470,6 +4928,18 @@ impl App {
                     (sel.2, sel.3) = if r.start < from.start { (from.end, r.start) } else { (from.start, r.end.max(from.end)) };
                 }
             }
+            // what's searched for in this chat
+            if let Some(f) = self.find.as_ref().filter(|f| !f.done.0.is_empty() && self.open.as_deref() == Some(chat)) {
+                let found = find_text(&g.job.text, &f.done.0);
+                if !found.is_empty() {
+                    let rects = bidi::char_rects(&g);
+                    let cur = f.hits.get(f.at) == Some(&m.id);
+                    let col = if cur { Color32::from_rgba_unmultiplied(255, 152, 0, 150) } else { Color32::from_rgba_unmultiplied(255, 213, 0, 85) };
+                    for r in found.into_iter().flat_map(|r| rects[r.start.min(rects.len())..r.end.min(rects.len())].iter()).filter(|r| r.is_positive()) {
+                        ui.painter().rect_filled(r.translate(vec2(at.x, at.y)), 0.0, col);
+                    }
+                }
+            }
             if let Some((_, _, a, b)) = self.msg_sel.clone().filter(|_| mine(&self.msg_sel)) {
                 let (a, b) = (a.min(b), a.max(b));
                 if a < b {
@@ -4515,11 +4985,15 @@ impl App {
             self.poll_block(ui, chat, m, pl, Rect::from_min_size(pos2(left, y), vec2(cw, poll_h)), actions);
             y += poll_h;
         }
+        for (i, c) in cards.iter().enumerate() {
+            self.draw_card(ui, chat, m, i, c, Rect::from_min_size(pos2(left, y + 4.0), vec2(cw, c.h)), text_col, link_col, actions);
+            y += c.h + 6.0;
+        }
         let p = ui.painter();
         // meta
-        let meta_y = if meta_inline { y - 1.0 } else if media.is_some() && body_text.is_empty() && is_visual { y - 4.0 } else { y + 15.0 };
+        let meta_y = if meta_inline { y - 1.0 } else if media.is_some() && body_text.is_empty() && is_visual && cards.is_empty() { y - 4.0 } else { y + 15.0 };
         let mut mx = b.right() - pad.x;
-        let on_picture = media.is_some() && body_text.is_empty() && is_visual && !meta_inline;
+        let on_picture = media.is_some() && body_text.is_empty() && is_visual && cards.is_empty() && !meta_inline;
         if on_picture {
             let bg = Rect::from_min_max(pos2(mx - meta_w - 8.0, meta_y - 18.0), pos2(mx + 2.0, meta_y));
             p.rect_filled(bg, 8.0, Color32::from_black_alpha(110));
@@ -4599,6 +5073,7 @@ impl App {
         if resp.double_clicked() {
             actions.push(Action::Reply(chat_s.clone(), mid.clone()));
         }
+        let msg_pinned = resp.context_menu_opened() && self.store.chats.get(chat).is_some_and(|c| c.pinned_now(now()).contains(&m.id));
         // right-clicking anything in the bubble (text, sticker, picture, file…) opens the menu
         resp.container_context_menu(|ui| {
             ui.set_min_width(190.0);
@@ -4632,6 +5107,9 @@ impl App {
             if ui.button(format!("{}   {}", if starred { icon::STAR_FILL } else { icon::STAR }, if starred { "Unstar" } else { "Star" })).clicked() {
                 actions.push(Action::Star(chat_s.clone(), mid.clone()));
             }
+            if ui.button(format!("{}   {}", icon::PIN, if msg_pinned { "Unpin" } else { "Pin for everyone" })).clicked() {
+                actions.push(Action::PinMsg(chat_s.clone(), mid.clone(), !msg_pinned));
+            }
             if has_media && ui.button(format!("{}   Save to Downloads", icon::DOWNLOAD)).clicked() {
                 actions.push(Action::Save(chat_s.clone(), mid.clone()));
             }
@@ -4652,6 +5130,114 @@ impl App {
             if let Some(url) = first_url(&text) {
                 links::open(&url);
             }
+        }
+    }
+
+    /// Lays out a message's cards (see `kinds.rs`).
+    fn measure_cards(&mut self, ui: &Ui, chat: &str, m: &Msg, inner_max: f32) -> Vec<CardLayout> {
+        if m.revoked || m.cards.is_empty() {
+            return vec![];
+        }
+        let (pal, p) = (self.pal, ui.painter().clone());
+        let w = inner_max.min(300.0);
+        let cards = m.cards.iter().enumerate();
+        cards
+            .map(|(i, c)| {
+                let tex = (!c.thumb.is_empty()).then(|| self.thumb(&format!("{chat}/{}/card{i}", m.id), &c.thumb)).flatten();
+                let side = if c.person || (tex.is_some() && !c.map) { 60.0 } else { 0.0 };
+                let tw = w - 24.0 - side;
+                let title = (!c.title.is_empty()).then(|| bidi::galley(&p, &c.title, bold(14.5), pal.text, tw, 2));
+                let sub = (!c.sub.is_empty()).then(|| bidi::galley(&p, &c.sub, font(13.0), pal.dim, tw, 6));
+                let text_h = title.as_ref().map_or(0.0, |g| g.size().y) + sub.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+                let img_h = if c.map { 130.0 } else { 0.0 };
+                let head_h = if text_h > 0.0 || side > 0.0 { (text_h + 18.0).max(if side > 0.0 { 64.0 } else { 0.0 }) } else { 0.0 };
+                let h = img_h + head_h + c.buttons.len() as f32 * 38.0;
+                CardLayout { tex, side, title, sub, text_h, img_h, head_h, w, h }
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_card(&mut self, ui: &mut Ui, chat: &str, m: &Msg, i: usize, l: &CardLayout, r: Rect, text_col: Color32, link_col: Color32, actions: &mut Vec<Action>) {
+        let pal = self.pal;
+        if !ui.is_rect_visible(r) {
+            return;
+        }
+        let Some(c) = m.cards.get(i) else { return };
+        ui.painter().rect_filled(r, 8.0, pal.quote_bg);
+        let mut y = r.top();
+        if l.img_h > 0.0 {
+            let ir = Rect::from_min_size(r.min, vec2(r.width(), l.img_h));
+            let round = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+            match &l.tex {
+                Some(t) => {
+                    ui.painter().add(egui::epaint::RectShape::filled(ir, round, Color32::WHITE).with_texture(t.id(), crop_uv(t, ir.width() / ir.height())));
+                }
+                None => {
+                    ui.painter().rect_filled(ir, round, pal.selected);
+                }
+            }
+            // the place is in the middle of the map
+            let at = ir.center();
+            ui.painter().circle_filled(at + vec2(0.0, 1.0), 11.0, Color32::from_black_alpha(70));
+            ui.painter().circle_filled(at, 10.0, Color32::WHITE);
+            ui.painter().circle_filled(at, 7.0, theme::hex(0xea4335));
+            y += l.img_h;
+        }
+        if l.head_h > 0.0 {
+            let mut x = r.left() + 12.0;
+            if l.side > 0.0 {
+                let a = Rect::from_center_size(pos2(x + 22.0, y + l.head_h / 2.0), vec2(44.0, 44.0));
+                match &l.tex {
+                    Some(t) if !c.person => {
+                        ui.painter().add(egui::epaint::RectShape::filled(a, 6.0, Color32::WHITE).with_texture(t.id(), square_uv(t)));
+                    }
+                    _ => self.draw_avatar(ui, a, if c.jid.is_empty() { &c.title } else { &c.jid }, &c.title),
+                }
+                x += l.side;
+            }
+            let mut ty = y + (l.head_h - l.text_h) / 2.0;
+            let right = r.right() - 12.0;
+            for (g, col) in [(&l.title, text_col), (&l.sub, pal.dim)] {
+                if let Some(g) = g {
+                    ui.painter().galley_with_override_text_color(pos2(bidi::draw_x(g, x, right), ty), g.clone(), col);
+                    ty += g.size().y + 2.0;
+                }
+            }
+            y += l.head_h;
+        }
+        for (k, b) in c.buttons.iter().enumerate() {
+            let br = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), 38.0));
+            let resp = ui.interact(br, Id::new(("card", chat, &m.id, i, k)), Sense::click());
+            hover_rect(ui, &resp, br.shrink(2.0), 6.0, pal.selected.gamma_multiply(0.7));
+            if y > r.top() + 1.0 {
+                ui.painter().hline(br.x_range(), br.top(), Stroke::new(1.0, pal.dim.gamma_multiply(0.25)));
+            }
+            use crate::store::CardAct as A;
+            let ic = match &b.act {
+                A::Open(_) => icon::OPEN,
+                A::Chat(_) => icon::SEND,
+                A::Copy(_) => icon::COPY,
+                A::Reply => icon::REPLY,
+                A::Join { .. } => icon::PEOPLE,
+            };
+            let p = ui.painter();
+            let g = bidi::galley(p, &b.label, font(14.0), link_col, br.width() - 56.0, 1);
+            let w = g.size().x.min(br.width() - 56.0) + 22.0;
+            let x = br.center().x - w / 2.0;
+            p.text(pos2(x + 7.0, br.center().y), Align2::CENTER_CENTER, ic, font(13.0), link_col);
+            let gy = br.center().y - g.size().y / 2.0;
+            p.galley(pos2(bidi::draw_x(&g, x + 22.0, x + w), gy), g, link_col);
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            // where a link really goes
+            let resp = match &b.act {
+                A::Open(u) => resp.on_hover_text(u.chars().take(120).collect::<String>()),
+                _ => resp,
+            };
+            if resp.clicked() {
+                actions.push(Action::Card(chat.to_string(), m.id.clone(), b.label.clone(), b.act.clone()));
+            }
+            y += 38.0;
         }
     }
 
@@ -4876,7 +5462,7 @@ impl App {
             let xr = Rect::from_center_size(pos2(r.right() - 30.0, br.center().y), vec2(30.0, 30.0));
             let x = ui.interact(xr, Id::new("bar-x"), Sense::click());
             ui.painter().text(xr.center(), Align2::CENTER_CENTER, icon::CLOSE, font(13.0), pal.dim);
-            if x.clicked() || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            if x.clicked() || (!self.menu_open && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))) {
                 if self.editing.take().is_some() {
                     self.drafts.remove(chat);
                 }
@@ -4895,8 +5481,9 @@ impl App {
         let t = ease(ui.ctx().animate_bool_with_time(Id::new("emoji-btn-hl"), er.hovered() || self.emoji_open, anim_secs(0.12)));
         hover_circle_t(ui, &er, eb.center(), 20.0, pal.selected, t);
         ui.painter().text(eb.center(), Align2::CENTER_CENTER, icon::EMOJI, font(20.0), pal.dim);
-        if er.clicked() {
+        if er.on_hover_text("Emoji and stickers").clicked() {
             self.emoji_open = !self.emoji_open;
+            self.recent_emoji = self.settings.recent_emoji.clone();
             self.sticker_list = None;
         }
         let ab = Rect::from_center_size(pos2(row.left() + 74.0, row.bottom() - 31.0), vec2(40.0, 40.0));
@@ -4905,10 +5492,14 @@ impl App {
         ui.painter().text(ab.center(), Align2::CENTER_CENTER, icon::ADD, font(19.0), pal.dim);
         let mut pick = false;
         let mut new_poll = false;
+        let mut contacts = false;
         egui::Popup::menu(&ar).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
             ui.set_min_width(180.0);
             if ui.button(format!("{}   Photos & files", icon::DOC)).clicked() {
                 pick = true;
+            }
+            if ui.button(format!("{}   Contact", icon::CONTACT)).clicked() {
+                contacts = true;
             }
             if ui.button(format!("{}   Poll", icon::POLL)).clicked() {
                 new_poll = true;
@@ -4920,6 +5511,9 @@ impl App {
                 let files = crate::sys::pick_files(owner);
                 (!files.is_empty()).then(|| media::stage_files(files))
             });
+        }
+        if contacts {
+            self.dialog = Some(Dialog::Pick(Picker::new(Pick::Contacts(chat.to_string()), self.contact_list(""), 0)));
         }
         if new_poll {
             self.dialog = Some(Dialog::Poll { chat: chat.to_string(), question: String::new(), options: vec![String::new(), String::new()], multi: false });
@@ -4987,7 +5581,8 @@ impl App {
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
                 bidi::text_edit(ui, draft, font(15.0), true, "composer", |t| {
-                    t.frame(egui::Frame::NONE).hint_text("Type a message").desired_width(f32::INFINITY).desired_rows(1).margin(vec2(0.0, 8.0))
+                    // (with a frame set, egui ignores `margin`)
+                    t.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6))).hint_text("Type a message").desired_width(f32::INFINITY).desired_rows(1)
                 })
             })
             .inner;
@@ -5109,15 +5704,27 @@ impl App {
                             self.sticker_grid(ui, chat, actions);
                             return;
                         }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                            for e in EMOJIS {
-                                if ui.add(egui::Button::new(egui::RichText::new(*e).font(font(22.0))).frame(false).min_size(vec2(36.0, 36.0))).clicked() {
-                                    self.drafts.entry(chat.to_string()).or_default().push_str(e);
-                                    self.focus_composer = true;
+                        let mut put_in = None;
+                        let mut grid = |ui: &mut Ui, list: &mut dyn Iterator<Item = &str>| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                                for e in list {
+                                    if ui.add(egui::Button::new(egui::RichText::new(e).font(font(22.0))).frame(false).min_size(vec2(36.0, 36.0))).clicked() {
+                                        put_in = Some(e.to_string());
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        };
+                        if !self.recent_emoji.is_empty() {
+                            ui.label(egui::RichText::new("Recent").font(font(12.5)).color(pal.dim));
+                            grid(ui, &mut self.recent_emoji.iter().map(|e| e.as_str()));
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new("All").font(font(12.5)).color(pal.dim));
+                        }
+                        grid(ui, &mut EMOJIS.iter().copied());
+                        if let Some(e) = put_in {
+                            self.insert_emoji(ui.ctx(), chat, e);
+                        }
                     });
                 });
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
@@ -5244,8 +5851,7 @@ impl App {
 
     /// A dimmed backdrop with a card in the middle. Returns true when it should close
     /// (backdrop clicked or Escape).
-    fn modal(&self, ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
-        let pal = self.pal;
+    fn modal(pal: Pal, ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
         let screen = ctx.content_rect();
         let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         // (motion.rs fades the backdrop and zooms the card in and out)
@@ -5281,7 +5887,7 @@ impl App {
         match d {
             Dialog::Poll { chat, mut question, mut options, mut multi } => {
                 let mut done = None;
-                let mut close = self.modal(ctx, "poll-dialog", 420.0, |ui| {
+                let mut close = Self::modal(pal, ctx, "poll-dialog", 420.0, |ui| {
                     title(ui, "Create poll");
                     ui.label(egui::RichText::new("Question").font(font(13.0)).color(pal.dim));
                     let (qr, _) = bidi::text_edit(ui, &mut question, font(14.0), false, "poll-question", |t| t.hint_text("Ask a question").desired_width(f32::INFINITY));
@@ -5339,7 +5945,7 @@ impl App {
             }
             Dialog::Delete { chat, id, everyone } => {
                 let (mut all, mut me, mut no) = (false, false, false);
-                let close = self.modal(ctx, "delete", 360.0, |ui| {
+                let close = Self::modal(pal, ctx, "delete", 360.0, |ui| {
                     ui.label(egui::RichText::new("Delete message?").font(bold(16.0)).color(pal.text));
                     ui.add_space(18.0);
                     let btn = |ui: &mut Ui, t: &str| {
@@ -5365,11 +5971,13 @@ impl App {
             }
             Dialog::Confirm { text, button, chat, act } => {
                 let (mut yes, mut no) = (false, false);
-                let close = self.modal(ctx, "confirm", 380.0, |ui| {
+                // red only for what takes something away
+                let fill = if matches!(act, ChatAct::Join { .. }) { pal.accent } else { pal.danger };
+                let close = Self::modal(pal, ctx, "confirm", 380.0, |ui| {
                     ui.label(bidi::label(ui, &text, font(15.0), pal.text, ui.available_width(), 10));
                     ui.add_space(16.0);
                     ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        yes = ui.add(egui::Button::new(egui::RichText::new(&button).font(bold(14.0)).color(Color32::WHITE)).fill(pal.danger).min_size(vec2(96.0, 34.0)).corner_radius(17.0)).clicked();
+                        yes = ui.add(egui::Button::new(egui::RichText::new(&button).font(bold(14.0)).color(Color32::WHITE)).fill(fill).min_size(vec2(96.0, 34.0)).corner_radius(17.0)).clicked();
                         no = cancel_btn(ui);
                     });
                 });
@@ -5379,141 +5987,455 @@ impl App {
                     self.dialog = Some(Dialog::Confirm { text, button, chat, act });
                 }
             }
-            Dialog::Pick { kind, items, mut picked, mut q, mut subject } => {
-                let (t, verb) = match &kind {
-                    Pick::NewGroup => ("New group", "Create"),
-                    Pick::Forward(_) => ("Forward to…", "Forward"),
-                    Pick::AddMembers(_) => ("Add members", "Add"),
-                };
-                let names: HashMap<&str, &str> = items.iter().map(|(j, n)| (j.as_str(), n.as_str())).collect();
-                let mut done = false;
-                let mut cancel = false;
-                let close = self.modal(ctx, "pick", 440.0, |ui| {
-                    title(ui, t);
-                    if matches!(kind, Pick::NewGroup) {
-                        let (nr, _) = bidi::text_edit(ui, &mut subject, font(15.0), false, "group-name", |t| t.hint_text("Group name").desired_width(f32::INFINITY));
-                        if just_opened(ui.ctx(), Id::new("group-name-focus")) {
-                            nr.request_focus();
-                        }
-                        ui.add_space(8.0);
+            Dialog::Pick(p) => self.pick_ui(ctx, p),
+        }
+    }
+
+    /// The dialog that picks people or chats: search, a list with pictures, what's picked,
+    /// and for forwarding also the message itself and a note to send along.
+    ///
+    /// Keyboard: type to search, ↑/↓ to move, Enter to pick; Enter again goes ahead. Escape
+    /// clears the search, then closes.
+    fn pick_ui(&mut self, ctx: &egui::Context, mut d: Picker) {
+        const ROW: f32 = 54.0;
+        const HEAD: f32 = 30.0;
+        let pal = self.pal;
+        let forward = matches!(d.kind, Pick::Forward(_));
+        let group = matches!(d.kind, Pick::NewGroup);
+        let (heading, verb) = match &d.kind {
+            Pick::NewGroup => ("New group", "Create"),
+            Pick::Forward(_) => ("Forward to", "Forward"),
+            Pick::AddMembers(_) => ("Add members", "Add"),
+            Pick::Contacts(_) => ("Send contacts", "Send"),
+        };
+        let field_bg = if pal.dark { theme::hex(0x2a3942) } else { pal.field };
+        let edit_id = |salt: &str| Id::new(("bidi_edit", salt));
+        let mut submit = false;
+        let mut cancel = false;
+        let mut reveal = false;
+
+        // keys first, before the text boxes see them
+        if !d.q.is_empty() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            d.q.clear();
+            d.cur = 0;
+            d.to_top = true;
+        }
+        let shown = pick_matches(&d.items, &d.q);
+        d.cur = d.cur.min(shown.len().saturating_sub(1));
+        let (up, down, enter) = ctx.input_mut(|i| {
+            // (a held Enter must not pick someone and then send right away)
+            let fresh = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, .. }));
+            let m = egui::Modifiers::NONE;
+            (i.count_and_consume_key(m, Key::ArrowUp), i.count_and_consume_key(m, Key::ArrowDown), i.consume_key(m, Key::Enter) && fresh)
+        });
+        if up + down > 0 && !shown.is_empty() {
+            let lit = d.moved || !d.q.is_empty();
+            if down > 0 {
+                // the first press only lights up the first row
+                let first = usize::from(!lit && d.cur == 0);
+                d.cur = (d.cur + down - first).min(shown.len() - 1);
+            } else {
+                d.cur = d.cur.saturating_sub(up);
+            }
+            d.moved = true;
+            reveal = true;
+        }
+        if enter {
+            if ctx.memory(|m| m.has_focus(edit_id("pick-note"))) {
+                submit = d.ready();
+            } else if ctx.memory(|m| m.has_focus(edit_id("group-name"))) {
+                ctx.memory_mut(|m| m.request_focus(edit_id("pick-search")));
+            } else if d.moved || !d.q.trim().is_empty() {
+                if let Some(&i) = shown.get(d.cur) {
+                    let jid = d.items[i].0.clone();
+                    d.toggle(&jid);
+                    if !d.q.is_empty() {
+                        d.q.clear();
+                        d.cur = 0;
+                        d.to_top = true;
                     }
-                    if !picked.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            let mut drop = None;
-                            for (k, j) in picked.iter().enumerate() {
-                                let n = names.get(j.as_str()).copied().unwrap_or(j.as_str());
-                                if ui.add(egui::Button::new(bidi::label(ui, &format!("{n}  ✕"), font(13.0), pal.text, 360.0, 1)).corner_radius(12.0)).clicked() {
-                                    drop = Some(k);
+                    d.moved = false;
+                }
+            } else {
+                submit = d.ready();
+            }
+        }
+        let shown = pick_matches(&d.items, &d.q);
+
+        let list_h = (ctx.content_rect().height() - 400.0 - if group { 46.0 } else { 0.0 }).clamp(110.0, 380.0);
+        let close = Self::modal(pal, ctx, "pick", 440.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let full = ui.available_width();
+
+            // title and close button
+            let (tr, _) = ui.allocate_exact_size(vec2(full, 30.0), Sense::hover());
+            ui.painter().text(pos2(tr.left(), tr.center().y), Align2::LEFT_CENTER, heading, bold(17.0), pal.text);
+            let xb = Rect::from_center_size(pos2(tr.right() - 14.0, tr.center().y), vec2(32.0, 32.0));
+            let xr = ui.interact(xb, Id::new("pick-close"), Sense::click());
+            hover_circle(ui, &xr, xb.center(), 16.0, pal.selected);
+            ui.painter().text(xb.center(), Align2::CENTER_CENTER, icon::CLOSE, font(13.0), pal.dim);
+            cancel |= xr.on_hover_text("Close").clicked();
+            ui.add_space(10.0);
+
+            if let Pick::Forward(msgs) = &d.kind {
+                self.forward_preview(ui, msgs);
+                ui.add_space(10.0);
+            }
+
+            // a rounded text box with an icon in front
+            let pill = |ui: &mut Ui, w: f32, ic: &str, text: &mut String, salt: &str, hint: &str| {
+                let (r, bg) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
+                ui.painter().rect_filled(r, 19.0, field_bg);
+                ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::CENTER_CENTER, ic, font(14.0), pal.dim);
+                let inner = Rect::from_min_max(pos2(r.left() + 40.0, r.top() + 7.0), pos2(r.right() - 16.0, r.bottom() - 2.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                let (te, _) = bidi::text_edit(&mut child, text, font(15.0), false, salt, |t| {
+                    t.frame(egui::Frame::NONE).hint_text(hint).desired_width(f32::INFINITY).margin(vec2(0.0, 5.0))
+                });
+                if bg.clicked() {
+                    te.request_focus();
+                }
+                te
+            };
+            let opened = just_opened(ui.ctx(), Id::new("pick-opened"));
+            if group {
+                let te = pill(ui, full, icon::PEOPLE, &mut d.subject, "group-name", "Group name");
+                if opened {
+                    te.request_focus();
+                }
+                ui.add_space(8.0);
+            }
+            let before = d.q.clone();
+            let te = pill(ui, full, icon::SEARCH, &mut d.q, "pick-search", "Search name or number");
+            if opened && !group {
+                te.request_focus();
+            }
+            if d.q != before {
+                d.cur = 0;
+                d.moved = false;
+                d.to_top = true;
+                ui.ctx().request_repaint();
+            }
+            ui.add_space(8.0);
+
+            // the list, with headings between chats and contacts while not searching
+            // (`shown` is from before this frame's typing, so it goes by the search from then)
+            let heads = before.trim().is_empty() && d.recent > 0;
+            let mut area = egui::ScrollArea::vertical().id_salt("pick-list").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]);
+            if std::mem::take(&mut d.to_top) {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show_viewport(ui, |ui, view| {
+                let top_of = |k: usize| k as f32 * ROW + if heads { HEAD + if k >= d.recent { HEAD } else { 0.0 } } else { 0.0 };
+                let total = if shown.is_empty() { list_h } else { top_of(shown.len() - 1) + ROW };
+                let (x0, y0) = (ui.max_rect().left(), ui.max_rect().top());
+                ui.set_height(total);
+                if shown.is_empty() {
+                    ui.painter().text(pos2(x0 + full / 2.0, y0 + list_h / 2.0), Align2::CENTER_CENTER, "No chats or contacts found", font(14.0), pal.dim);
+                }
+                if heads {
+                    let head = |y: f32, t: &str| ui.painter().text(pos2(x0 + 8.0, y0 + y + HEAD / 2.0), Align2::LEFT_CENTER, t, bold(12.5), pal.accent);
+                    head(0.0, "Recent chats");
+                    if d.recent < shown.len() {
+                        head(top_of(d.recent) - HEAD, "Contacts");
+                    }
+                }
+                let lit = d.moved || !before.trim().is_empty();
+                let mut toggled = None;
+                for (k, &i) in shown.iter().enumerate() {
+                    let y = top_of(k);
+                    let r = Rect::from_min_size(pos2(x0, y0 + y), vec2(full, ROW));
+                    if k == d.cur && reveal {
+                        ui.scroll_to_rect(r, None);
+                    }
+                    if y + ROW < view.top() || y > view.bottom() {
+                        continue;
+                    }
+                    let (jid, name) = &d.items[i];
+                    let resp = ui.interact(r, Id::new(("pick-row", jid)), Sense::click());
+                    let bg = r.shrink2(vec2(0.0, 1.0));
+                    if lit && k == d.cur {
+                        ui.painter().rect_filled(bg, 8.0, pal.selected);
+                    }
+                    hover_rect(ui, &resp, bg, 8.0, pal.selected);
+                    let av = Rect::from_center_size(pos2(r.left() + 28.0, r.center().y), vec2(40.0, 40.0));
+                    self.draw_avatar(ui, av, jid, name);
+                    let on = d.picked.contains(jid);
+                    let sub = if jid.ends_with("@g.us") {
+                        "Group".to_string()
+                    } else if *jid == self.store.me {
+                        "Message yourself".to_string()
+                    } else if name.starts_with('+') || !jid.ends_with("@s.whatsapp.net") {
+                        String::new()
+                    } else {
+                        crate::store::pretty_number(jid)
+                    };
+                    let p = ui.painter();
+                    let (tx, tw) = (av.right() + 12.0, (r.right() - 44.0 - av.right() - 12.0).max(20.0));
+                    let g = bidi::galley(p, name, font(15.5), pal.text, tw, 1);
+                    let ny = if sub.is_empty() { r.center().y - g.size().y / 2.0 } else { r.top() + 7.0 };
+                    put(p, g, tx, ny, pal.text);
+                    if !sub.is_empty() {
+                        put(p, bidi::galley(p, &sub, font(12.5), pal.dim, tw, 1), tx, r.top() + 29.0, pal.dim);
+                    }
+                    // a round tick box
+                    let c = pos2(r.right() - 24.0, r.center().y);
+                    let t = ease(ui.ctx().animate_bool_with_time(resp.id.with("on"), on, anim_secs(0.14)));
+                    if t < 1.0 {
+                        p.circle_stroke(c, 10.0, Stroke::new(1.5, pal.dim));
+                    }
+                    if t > 0.0 {
+                        p.circle_filled(c, 11.0 * t, pal.accent);
+                        p.text(c, Align2::CENTER_CENTER, icon::CHECK, font(12.0), Color32::WHITE.gamma_multiply(t));
+                    }
+                    if resp.clicked() {
+                        toggled = Some((k, jid.clone()));
+                    }
+                }
+                if let Some((k, jid)) = toggled {
+                    d.toggle(&jid);
+                    d.cur = k;
+                    d.moved = false;
+                    te.request_focus();
+                }
+            });
+            let (line, _) = ui.allocate_exact_size(vec2(full, 1.0), Sense::hover());
+            ui.painter().rect_filled(line, 0.0, pal.selected);
+            ui.add_space(8.0);
+
+            // who's picked (always the same height, so the list doesn't jump)
+            let (cr, _) = ui.allocate_exact_size(vec2(full, 32.0), Sense::hover());
+            if d.picked.is_empty() {
+                let t = if forward { "Pick one or more chats" } else { "Pick one or more people" };
+                ui.painter().text(pos2(cr.left() + 4.0, cr.center().y), Align2::LEFT_CENTER, t, font(13.5), pal.dim);
+            } else {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cr));
+                child.style_mut().always_scroll_the_only_direction = true;
+                let mut drop = None;
+                egui::ScrollArea::horizontal()
+                    .id_salt("pick-chips")
+                    .auto_shrink([false, false])
+                    .stick_to_right(true)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(&mut child, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for jid in &d.picked {
+                                let name = d.items.iter().find(|(j, _)| j == jid).map_or(jid.as_str(), |(_, n)| n.as_str());
+                                let g = bidi::galley(ui.painter(), name, font(13.0), pal.text, 150.0, 1);
+                                let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 62.0, 30.0), Sense::click());
+                                ui.painter().rect_filled(r, 15.0, field_bg);
+                                hover_rect(ui, &resp, r, 15.0, pal.selected);
+                                self.draw_avatar(ui, Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(24.0, 24.0)), jid, name);
+                                let gy = r.center().y - g.size().y / 2.0;
+                                put(ui.painter(), g, r.left() + 34.0, gy, pal.text);
+                                ui.painter().text(pos2(r.right() - 14.0, r.center().y), Align2::CENTER_CENTER, icon::CLOSE, font(9.5), pal.dim);
+                                if resp.on_hover_text("Remove").clicked() {
+                                    drop = Some(jid.clone());
                                 }
-                            }
-                            if let Some(k) = drop {
-                                picked.remove(k);
                             }
                         });
-                        ui.add_space(6.0);
-                    }
-                    let (te, _) = bidi::text_edit(ui, &mut q, font(14.0), false, "pick-search", |t| t.hint_text("Search name or number").desired_width(f32::INFINITY));
-                    if !matches!(kind, Pick::NewGroup) && ui.ctx().cumulative_frame_nr() % 2 == 0 && q.is_empty() && !te.has_focus() && picked.is_empty() {
-                        te.request_focus();
-                    }
-                    ui.add_space(6.0);
-                    let ql = q.trim().to_lowercase();
-                    let digits: String = ql.chars().filter(|c| c.is_ascii_digit()).collect();
-                    let shown: Vec<&(String, String)> = items
-                        .iter()
-                        .filter(|(j, n)| ql.is_empty() || n.to_lowercase().contains(&ql) || (digits.len() >= 3 && j.contains(&digits)))
-                        .collect();
-                    egui::ScrollArea::vertical().id_salt("pick-list").max_height(320.0).auto_shrink([false, true]).show_rows(ui, 30.0, shown.len(), |ui, range| {
-                        for (j, n) in &shown[range] {
-                            let mut on = picked.contains(j);
-                            let label = if j.ends_with("@s.whatsapp.net") && !n.starts_with('+') { format!("{n}   {}", crate::store::pretty_number(j)) } else { n.clone() };
-                            let changed = ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                let t = bidi::label(ui, &label, font(14.5), pal.text, (ui.available_width() - 34.0).max(50.0), 1);
-                                check(ui, &mut on, t).changed()
-                            }).inner;
-                            if changed {
-                                if on {
-                                    picked.push(j.clone());
-                                } else {
-                                    picked.retain(|x| x != j);
-                                }
-                            }
-                        }
                     });
-                    if shown.is_empty() {
-                        ui.label(egui::RichText::new("Nobody found").font(font(13.5)).color(pal.dim));
-                    }
-                    ui.add_space(12.0);
-                    let ok = !picked.is_empty() && (!matches!(kind, Pick::NewGroup) || !subject.trim().is_empty());
-                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        done = primary(ui, verb, ok);
-                        cancel = cancel_btn(ui);
-                        if matches!(kind, Pick::NewGroup) && !picked.is_empty() && subject.trim().is_empty() {
-                            ui.label(egui::RichText::new("Name the group").font(font(12.0)).color(pal.dim));
-                        }
-                    });
-                });
-                if done {
-                    match kind {
-                        Pick::NewGroup => match &self.conn {
-                            Some(c) => {
-                                c.create_group(subject.trim().to_string(), picked);
-                                self.notice("Creating the group…");
-                            }
-                            None => {
-                                let id = format!("120363{}@g.us", now());
-                                let c = self.store.chat(&id);
-                                c.name = subject.trim().to_string();
-                                c.last_ts = now();
-                                let msg = Msg { id: format!("DEMO{}", now()), ts: now(), kind: Kind::System, text: "You created this group".into(), ..Default::default() };
-                                c.upsert(msg);
-                                self.store.dirty = true;
-                                self.side = Side::Chats;
-                                self.open_chat(id);
-                            }
-                        },
-                        Pick::Forward(msgs) => self.forward(msgs, picked),
-                        Pick::AddMembers(g) => self.run(ctx, Action::Act(g, ChatAct::Add(picked))),
-                    }
-                } else if !(close || cancel) {
-                    self.dialog = Some(Dialog::Pick { kind, items, picked, q, subject });
+                if let Some(j) = drop {
+                    d.toggle(&j);
                 }
+            }
+            ui.add_space(10.0);
+
+            let ok = d.ready();
+            if forward {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    pill(ui, full - 52.0, icon::EDIT, &mut d.note, "pick-note", "Add a message (optional)");
+                    let (r, resp) = ui.allocate_exact_size(vec2(42.0, 38.0), if ok { Sense::click() } else { Sense::hover() });
+                    let t = ease(ui.ctx().animate_bool_with_time(Id::new("pick-send-on"), ok, anim_secs(0.16)));
+                    let grow = 1.0 + 0.06 * if ok { hov(ui, &resp) } else { 0.0 };
+                    ui.painter().circle_filled(r.center(), 20.0 * grow, field_bg.lerp_to_gamma(pal.accent, t));
+                    ui.painter().text(r.center() + vec2(1.0, 0.0), Align2::CENTER_CENTER, icon::SEND, font(17.0), pal.dim.lerp_to_gamma(Color32::WHITE, t));
+                    let tip = match d.picked.len() {
+                        0 => "Pick a chat first".to_string(),
+                        1 => "Forward".to_string(),
+                        n => format!("Forward to {n} chats"),
+                    };
+                    submit |= resp.on_hover_text(tip).clicked();
+                });
+            } else {
+                ui.allocate_ui_with_layout(vec2(full, 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if d.picked.is_empty() { verb.to_string() } else { format!("{verb} ({})", d.picked.len()) };
+                    let b = egui::Button::new(egui::RichText::new(label).font(bold(14.0)).color(Color32::WHITE)).fill(pal.accent).min_size(vec2(96.0, 34.0)).corner_radius(17.0);
+                    submit |= ui.add_enabled(ok, b).clicked();
+                    cancel |= ui.add(egui::Button::new(egui::RichText::new("Cancel").font(font(14.0))).frame(false).min_size(vec2(80.0, 34.0))).clicked();
+                    if group && !d.picked.is_empty() && !ok {
+                        ui.label(egui::RichText::new("Name the group").font(font(12.0)).color(pal.dim));
+                    }
+                });
+            }
+        });
+
+        if submit && self.conn.as_ref().is_some_and(|c| c.new_id().is_none()) {
+            // keep what was picked and typed for when the connection is back
+            self.notice("Not connected yet.");
+            submit = false;
+        }
+        if !submit {
+            if !(close || cancel) {
+                self.dialog = Some(Dialog::Pick(d));
+            }
+            return;
+        }
+        match d.kind {
+            Pick::NewGroup => match &self.conn {
+                Some(c) => {
+                    c.create_group(d.subject.trim().to_string(), d.picked);
+                    self.notice("Creating the group…");
+                }
+                None => {
+                    let id = format!("120363{}@g.us", now());
+                    let c = self.store.chat(&id);
+                    c.name = d.subject.trim().to_string();
+                    c.last_ts = now();
+                    let msg = Msg { id: format!("DEMO{}", now()), ts: now(), kind: Kind::System, text: "You created this group".into(), ..Default::default() };
+                    c.upsert(msg);
+                    self.store.dirty = true;
+                    self.side = Side::Chats;
+                    self.open_chat(id);
+                }
+            },
+            Pick::Forward(msgs) => self.forward(msgs, d.picked, d.note.trim().to_string()),
+            Pick::AddMembers(g) => self.run(ctx, Action::Act(g, ChatAct::Add(d.picked))),
+            Pick::Contacts(c) => {
+                let people: Vec<(String, String)> = d.picked.iter().filter_map(|j| d.items.iter().find(|(x, _)| x == j)).map(|(j, n)| (n.clone(), j.clone())).collect();
+                self.send_contacts(c, &people);
             }
         }
     }
 
-    /// Sends copies of messages to other chats.
-    fn forward(&mut self, msgs: Vec<(String, String)>, targets: Vec<String>) {
-        let payload: Vec<(Vec<u8>, String)> = msgs
-            .iter()
+    /// Sends contact cards for (name, JID)s.
+    fn send_contacts(&mut self, chat: String, people: &[(String, String)]) {
+        let msg = crate::kinds::share_contacts(people);
+        let id = match &self.conn {
+            Some(c) => match c.new_id() {
+                Some(id) => id,
+                None => return self.notice("Not connected yet."),
+            },
+            None => format!("DEMO{}C", now()),
+        };
+        if let Some(Item::New(mut m)) = crate::net::convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
+            m.status = if self.demo { Status::Read } else { Status::Pending };
+            self.pending_sends.insert(id.clone());
+            let c = self.store.chat(&chat);
+            c.upsert(m);
+            let timer = c.ephemeral;
+            self.store.dirty = true;
+            self.stick_bottom = true;
+            if let Some(conn) = &self.conn {
+                conn.send_raw(chat, id, msg, timer);
+            }
+        }
+    }
+
+    /// The message being forwarded, at the top of the dialog: picture, who wrote it, text.
+    fn forward_preview(&mut self, ui: &mut Ui, msgs: &[(String, String)]) {
+        let pal = self.pal;
+        let Some((chat, m)) = msgs.first().and_then(|(c, id)| {
+            let ch = self.store.chats.get(c)?;
+            Some((c.clone(), ch.messages[ch.find(id)?].clone()))
+        }) else {
+            return;
+        };
+        let mut tex = None;
+        if let Some(md) = &m.media {
+            match m.kind {
+                Kind::Sticker => tex = self.sticker_tex(&md.hash, &md.proto),
+                Kind::Image | Kind::Video | Kind::Gif => tex = self.preview_tex(ui.ctx(), &chat, &m),
+                _ => {}
+            }
+            if tex.is_none() && !md.thumb.is_empty() {
+                tex = self.thumb(&format!("{chat}/{}", m.id), &md.thumb);
+            }
+        } else if let Some(l) = m.link.as_ref().filter(|l| !l.thumb.is_empty()) {
+            tex = self.thumb(&format!("{chat}/{}/link", m.id), &l.thumb);
+        }
+        let who = if m.from_me { "You".to_string() } else { self.store.person_name(if m.sender.is_empty() { &chat } else { &m.sender }) };
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
+        let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+        p.rect_filled(r, 8.0, pal.quote_bg);
+        p.rect_filled(Rect::from_min_size(r.min, vec2(4.0, r.height())), egui::CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, pal.accent);
+        let mut right = r.right() - 12.0;
+        if let Some(t) = tex {
+            let b = Rect::from_center_size(pos2(r.right() - 33.0, r.center().y), vec2(50.0, 50.0));
+            p.add(egui::epaint::RectShape::filled(b, 6.0, Color32::WHITE).with_texture(t.id(), square_uv(&t)));
+            right = b.left() - 10.0;
+        }
+        let x = r.left() + 14.0;
+        let w = (right - x).max(20.0);
+        put(&p, bidi::galley(&p, &who, bold(13.0), pal.accent, w, 1), x, r.top() + 6.0, pal.accent);
+        let g = bidi::galley(&p, &self.preview(&m), font(13.5), pal.dim, w, 2);
+        p.galley(pos2(bidi::draw_x(&g, x, right), r.top() + 25.0), g, pal.dim);
+    }
+
+    /// What forwarding these messages sends: (encoded message or empty, text) each.
+    fn forward_payload(&self, msgs: &[(String, String)]) -> Vec<(Vec<u8>, String)> {
+        msgs.iter()
             .filter_map(|(c, id)| {
                 let ch = self.store.chats.get(c)?;
                 let m = &ch.messages[ch.find(id)?];
-                let proto = m.media.as_ref().map(|md| md.proto.clone()).unwrap_or_default();
-                if proto.is_empty() && m.text.is_empty() {
+                let proto = m.media.as_ref().map(|md| md.proto.clone()).unwrap_or_else(|| m.raw.clone());
+                if m.waiting {
+                    return None;
+                }
+                if proto.is_empty() && m.text.is_empty() && !(self.demo && m.media.is_some()) {
                     return None;
                 }
                 Some((proto, m.text.clone()))
             })
-            .collect();
+            .collect()
+    }
+
+    /// Sends copies of messages to other chats, followed by a note if there is one.
+    fn forward(&mut self, msgs: Vec<(String, String)>, targets: Vec<String>, note: String) {
+        let payload = self.forward_payload(&msgs);
         if payload.is_empty() {
             self.notice("That message can't be forwarded.");
             return;
         }
-        let n = targets.len();
+        let done = match targets.as_slice() {
+            [one] => {
+                let name = self.store.chats.get(one).map_or_else(|| self.store.person_name(one), |c| self.store.chat_name(c));
+                format!("Forwarded to {}", name.trim_start_matches("~ "))
+            }
+            many => format!("Forwarded to {} chats", many.len()),
+        };
         match &self.conn {
-            Some(c) => c.forward(targets, payload),
+            Some(c) => {
+                let targets = targets.into_iter().map(|t| {
+                    let timer = self.store.chats.get(&t).map_or(0, |c| c.ephemeral);
+                    (t, timer)
+                });
+                c.forward(targets.collect(), payload, note);
+            }
             None => {
+                let mut copies: Vec<Msg> = msgs
+                    .iter()
+                    .filter_map(|(c, id)| {
+                        let ch = self.store.chats.get(c)?;
+                        let m = &ch.messages[ch.find(id)?];
+                        Some(Msg { kind: m.kind, text: m.text.clone(), media: m.media.clone(), link: m.link.clone(), cards: m.cards.clone(), text_in_card: m.text_in_card, raw: m.raw.clone(), forwarded: true, ..Default::default() })
+                    })
+                    .collect();
+                if !note.is_empty() {
+                    copies.push(Msg { text: note, ..Default::default() });
+                }
                 for t in targets {
-                    for (_, text) in &payload {
-                        let m = Msg { id: format!("DEMO{}{}", now(), t.len()), from_me: true, ts: now(), text: text.clone(), status: Status::Read, forwarded: true, ..Default::default() };
+                    for (i, m) in copies.iter().enumerate() {
+                        let m = Msg { id: format!("DEMO{}F{i}", now()), from_me: true, ts: now(), status: Status::Read, ..m.clone() };
                         self.store.chat(&t).upsert(m);
                     }
                 }
                 self.store.dirty = true;
             }
         }
-        self.notice(if n == 1 { "Forwarded".to_string() } else { format!("Forwarded to {n} chats") });
+        self.notice(done);
     }
 
     fn send_poll(&mut self, chat: String, question: String, options: Vec<String>, multi: bool) {
@@ -5574,7 +6496,10 @@ impl App {
                 ui.painter().text(screen.center(), Align2::CENTER_CENTER, e, font(15.0), white);
             } else if let Some(vid) = v.video.as_mut() {
                 let gif = v.kind == Kind::Gif;
-                let r = fit(vec2(vid.w as f32, vid.h as f32), 3.0);
+                let mut r = fit(vec2(vid.w as f32, vid.h as f32), 3.0);
+                if gif {
+                    r = zoom_pan(ui, &mut v.zoom, &mut v.pan, v.wheel, r, screen);
+                }
                 inside = Some(r);
                 match &vid.tex {
                     Some(t) => {
@@ -5678,17 +6603,26 @@ impl App {
                     }
                     at -= f.1;
                 }
-                let r = fit(cur.0.size_vec2(), 2.0);
+                let r = zoom_pan(ui, &mut v.zoom, &mut v.pan, v.wheel, fit(cur.0.size_vec2(), 2.0), screen);
                 inside = Some(r);
                 ui.painter().image(cur.0.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), white);
             } else if let Some(t) = &v.tex {
                 let r = fit(t.size_vec2(), 1.0 / ctx.pixels_per_point().max(0.5) * 2.0);
+                let r = zoom_pan(ui, &mut v.zoom, &mut v.pan, v.wheel, r, screen);
                 inside = Some(r);
                 ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), white);
             } else {
                 ui.painter().text(screen.center(), Align2::CENTER_CENTER, "Loading…", font(15.0), white);
             }
 
+            // while zoomed: how far, and how to go back
+            if v.zoom > 1.001 {
+                let t = format!("{:.0}%   ·   double-click to fit", v.zoom * 100.0);
+                let g = ui.painter().layout_no_wrap(t, font(13.0), white);
+                let pill = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 32.0), g.size() + vec2(24.0, 12.0));
+                ui.painter().rect_filled(pill, pill.height() / 2.0, Color32::from_black_alpha(170));
+                ui.painter().galley(pill.center() - g.size() / 2.0, g, white);
+            }
             // top bar: the file's name, then open in its app (documents), save, close
             let top = Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + 64.0));
             if !v.name.is_empty() && v.kind == Kind::Document {
@@ -5885,6 +6819,30 @@ impl App {
         out
     }
 
+    /// Puts an emoji where the cursor is in the message box (replacing selected text), and
+    /// first in the recent ones.
+    fn insert_emoji(&mut self, ctx: &egui::Context, chat: &str, e: String) {
+        let draft = self.drafts.entry(chat.to_string()).or_default();
+        let id = Id::new(("bidi_edit", "composer"));
+        let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let len = draft.chars().count();
+        let (a, b) = st.cursor.char_range().map_or((len, len), |r| (r.primary.index.0.min(len), r.secondary.index.0.min(len)));
+        let (a, b) = (a.min(b), a.max(b));
+        let byte = |i: usize| draft.char_indices().nth(i).map_or(draft.len(), |(p, _)| p);
+        let span = byte(a)..byte(b);
+        draft.replace_range(span, &e);
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(a + e.chars().count()))));
+        st.store(ctx, id);
+        self.focus_composer = true;
+        let r = &mut self.settings.recent_emoji;
+        r.retain(|x| *x != e);
+        r.insert(0, e);
+        r.truncate(18);
+        if !self.demo {
+            self.settings.save();
+        }
+    }
+
     /// Puts "@Name " in place of the "@…" being typed, and remembers who it is.
     fn apply_mention(&mut self, ctx: &egui::Context, chat: &str, (name, jid): &(String, String)) {
         let Some(draft) = self.drafts.get_mut(chat) else { return };
@@ -5916,6 +6874,44 @@ impl App {
             }
         }
         (text, jids)
+    }
+
+    /// Remembers a reaction for the chat list (a removed one clears it again).
+    fn note_reaction(&mut self, chat: &str, target: &str, who: &str, emoji: &str, live: bool) {
+        let Some(c) = self.store.chats.get_mut(chat) else { return };
+        if emoji.is_empty() {
+            if c.reaction.as_ref().is_some_and(|r| r.target == target && r.who == who) {
+                c.reaction = None;
+                self.store.dirty = true;
+            }
+        } else if live {
+            c.reaction = Some(crate::store::Reacted { who: who.into(), emoji: emoji.into(), target: target.into(), ts: now() });
+            self.store.dirty = true;
+        }
+    }
+
+    /// "Dana reacted ❤️ to “see you…”" for a chat's latest reaction, while no newer message
+    /// came.
+    fn reaction_line(&self, chat: &str) -> Option<String> {
+        let c = self.store.chats.get(chat)?;
+        let r = c.reaction.as_ref()?;
+        if c.messages.last().is_some_and(|m| m.ts > r.ts) {
+            return None;
+        }
+        let m = &c.messages[c.find(&r.target)?];
+        let mut quote = self.preview(m);
+        if let Some((i, _)) = quote.char_indices().nth(60) {
+            quote.truncate(i);
+            quote.push('…');
+        }
+        let who = if r.who == "me" {
+            "You reacted".to_string()
+        } else if c.is_group() {
+            format!("{} reacted", self.store.person_name(&r.who).trim_start_matches("~ "))
+        } else {
+            "Reacted".to_string() // the chat's name already says who
+        };
+        Some(format!("{who} {} to “{quote}”", r.emoji))
     }
 
     /// A message in one line, with @mentions as names.
@@ -6110,6 +7106,77 @@ fn pop_on_change(ctx: &egui::Context, id: Id, value: u64) -> f32 {
 
 /// A checkbox whose box has an outline: the theme draws widgets without one, which leaves an
 /// unticked box nearly invisible on a dialog.
+/// Zooms and drags a picture in the viewer. `base` is where it sits when it fits the window;
+/// returns where it's drawn now. The wheel zooms toward the pointer, a drag moves it while
+/// it's bigger than the window, and a double-click zooms in there (or back to fit).
+fn zoom_pan(ui: &mut Ui, zoom: &mut f32, pan: &mut egui::Vec2, wheel: (f32, f32), base: Rect, screen: Rect) -> Rect {
+    let cur = Rect::from_center_size(base.center() + *pan, base.size() * *zoom);
+    let resp = ui.interact(cur, Id::new("viewer-zoom"), Sense::click_and_drag());
+    let mut f = wheel.1 * (wheel.0 * 0.005).exp();
+    let mut at = ui.ctx().pointer_hover_pos().unwrap_or(base.center());
+    if resp.double_clicked() {
+        f = if *zoom > 1.001 { 1.0 / *zoom } else { 2.5 };
+        at = resp.interact_pointer_pos().unwrap_or(at);
+    }
+    if (f - 1.0).abs() > 1e-4 {
+        let new = (*zoom * f).clamp(1.0, 10.0);
+        let k = new / *zoom;
+        // the spot under the pointer stays under it
+        let c = base.center() + *pan;
+        *pan = at - (at - c) * k - base.center();
+        *zoom = new;
+    }
+    if *zoom > 1.001 {
+        if resp.dragged() {
+            *pan += resp.drag_delta();
+        }
+        resp.on_hover_cursor(if ui.input(|i| i.pointer.primary_down()) { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+    }
+    // no dragging it off screen: an edge can't come further in than the window's edge
+    let size = base.size() * *zoom;
+    let room = ((size - screen.size()) / 2.0).max(egui::Vec2::ZERO);
+    let off = base.center() - screen.center();
+    pan.x = (pan.x + off.x).clamp(-room.x, room.x) - off.x;
+    pan.y = (pan.y + off.y).clamp(-room.y, room.y) - off.y;
+    if *zoom <= 1.001 {
+        *pan = egui::Vec2::ZERO;
+    }
+    Rect::from_center_size(base.center() + *pan, size)
+}
+
+/// What a read receipt for a message needs: (id, sender, address it came from).
+type ReadRef = (String, String, String);
+
+fn read_ref(m: &Msg) -> ReadRef {
+    (m.id.clone(), m.sender.clone(), m.via.clone())
+}
+
+/// Receipts for messages being read. Messages saved before their address was kept get one
+/// for the phone number and one for the private ID, since either may be the one the phone
+/// files the chat under.
+fn read_refs(store: &crate::store::Store, chat: &str, msgs: &[&Msg]) -> Vec<ReadRef> {
+    let mut out = vec![];
+    for m in msgs {
+        out.push(read_ref(m));
+        if m.via.is_empty() {
+            let who = if chat.ends_with("@g.us") { m.sender.as_str() } else { chat };
+            if let Some(lid) = store.lid_of(who) {
+                out.push((m.id.clone(), m.sender.clone(), lid.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// A submenu that stays open when one of its items is clicked, so sounds can be tried one
+/// after another. Clicking outside it (or Escape) closes it.
+fn sound_submenu(ui: &mut Ui, label: impl Into<String>, content: impl FnOnce(&mut Ui)) {
+    use egui::containers::menu::{MenuConfig, SubMenuButton};
+    SubMenuButton::new(label.into())
+        .config(MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+        .ui(ui, content);
+}
+
 fn check(ui: &mut Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> egui::Response {
     ui.scope(|ui| {
         let dim = ui.visuals().weak_text_color();
@@ -6136,6 +7203,19 @@ fn first_url(text: &str) -> Option<String> {
 }
 
 /// A link's preview card in a message, measured.
+struct CardLayout {
+    tex: Option<TextureHandle>,
+    /// Room for the round or square picture at the side.
+    side: f32,
+    title: Option<Arc<egui::Galley>>,
+    sub: Option<Arc<egui::Galley>>,
+    text_h: f32,
+    img_h: f32,
+    head_h: f32,
+    w: f32,
+    h: f32,
+}
+
 struct LinkCard {
     url: String,
     tex: Option<TextureHandle>,
@@ -6316,6 +7396,9 @@ impl crate::backend::App for App {
                 _ => self.attach = Some(Attach { chat, files: s.files, tex, focus: true }),
             }
         }
+        if self.last_save.elapsed() > Duration::from_secs(8) && !self.demo {
+            self.keep_drafts();
+        }
         if self.store.dirty && self.last_save.elapsed() > Duration::from_secs(8) && !self.demo {
             self.store.save();
             self.last_save = Instant::now();
@@ -6344,6 +7427,16 @@ impl crate::backend::App for App {
         }
         // photos off screen for a while give their memory back
         self.previews.retain(|_, (_, seen)| *seen + 120 >= pass);
+        // the wheel over a photo zooms it instead of scrolling the chat behind
+        // (documents keep it: they scroll)
+        if let Some(v) = self.viewer.as_mut().filter(|v| v.doc.is_none()) {
+            v.wheel = ctx.input_mut(|i| {
+                let d = i.smooth_scroll_delta.y;
+                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                (d, i.zoom_delta())
+            });
+        }
+        self.menu_open = egui::Popup::is_any_open(&ctx);
         // before the composer, so Enter and Escape go to the preview
         self.attach_ui(&ctx);
         let mut actions = vec![];
@@ -6378,7 +7471,7 @@ impl crate::backend::App for App {
         self.viewer_ui(&ctx);
         self.dialog_ui(&ctx);
         self.notices_ui(&ctx);
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && self.viewer.is_none() && self.attach.is_none() && self.reply_to.is_none() && self.editing.is_none() && !self.emoji_open && self.recorder.is_none() {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && !self.menu_open && self.viewer.is_none() && self.attach.is_none() && self.reply_to.is_none() && self.editing.is_none() && !self.emoji_open && self.recorder.is_none() {
             if !self.search.is_empty() {
                 self.search.clear();
             } else if self.info_open && self.open.is_some() {
@@ -6397,12 +7490,14 @@ impl crate::backend::App for App {
 
     fn on_hide(&mut self) {
         if !self.demo {
+            self.keep_drafts();
             self.store.save();
         }
     }
 
     fn on_exit(&mut self) {
         if !self.demo {
+            self.keep_drafts();
             self.store.save();
         }
         if let Some(c) = self.conn.take() {
@@ -6442,6 +7537,27 @@ mod tests {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    #[test]
+    fn finding_text() {
+        assert_eq!(find_text("Dana and dana", "dana"), vec![0..4, 9..13]);
+        assert_eq!(find_text("see you\nsoon", "you soon"), vec![4..12]);
+        assert_eq!(find_text("שלום שלום", "לום"), vec![1..4, 6..9]);
+        assert!(find_text("abc", "").is_empty());
+        assert!(find_text("ab", "abc").is_empty());
+    }
+
+    #[test]
+    fn picker_search() {
+        let items: Vec<(String, String)> =
+            [("972501112222@s.whatsapp.net", "Jordana"), ("1@g.us", "Team Dana"), ("972503334444@s.whatsapp.net", "דנה לוי")].map(|(a, b)| (a.to_string(), b.to_string())).into();
+        assert_eq!(pick_matches(&items, " "), vec![0, 1, 2]);
+        // a word that starts with it beats one that only contains it
+        assert_eq!(pick_matches(&items, "dana"), vec![1, 0]);
+        assert_eq!(pick_matches(&items, "לוי"), vec![2]);
+        assert_eq!(pick_matches(&items, "50 333"), vec![2]);
+        assert!(pick_matches(&items, "zzz").is_empty());
+    }
 
     #[test]
     fn typed_numbers_become_chat_ids() {

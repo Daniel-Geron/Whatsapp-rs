@@ -188,6 +188,39 @@ pub fn store() -> Store {
     let mut m = mk(true, "", 9 * day - 100, "Will do, Mom");
     m.status = Status::Read;
     c.upsert(m);
+    // one of each of the less common kinds
+    {
+        use crate::store::{Card, CardAct, CardButton, PinnedMsg};
+        let b = |label: &str, act: CardAct| CardButton { label: label.into(), act };
+        let shared = crate::kinds::share_contacts(&[("Yossi".into(), "972502222222@s.whatsapp.net".into())]);
+        if let Some(crate::net::Item::New(m)) = crate::net::convert(&shared, "DEMOCONTACT".into(), false, mom.into(), String::new(), now - 8 * day) {
+            c.upsert(m);
+        }
+        let mut m = mk(false, mom, 8 * day - 100, "Jaffa Port, Tel Aviv");
+        m.id = "DEMOPLACE".into();
+        m.kind = Kind::Location;
+        m.text_in_card = true;
+        m.cards = vec![Card {
+            title: "Jaffa Port".into(),
+            sub: "Tel Aviv-Yafo".into(),
+            thumb: gradient_jpeg(200, 100, [170, 211, 223], [242, 239, 233]),
+            map: true,
+            buttons: vec![b("Open in Google Maps", CardAct::Open("https://www.google.com/maps/search/?api=1&query=32.05,34.75".into()))],
+            ..Default::default()
+        }];
+        c.upsert(m);
+        let mut m = mk(false, mom, 8 * day - 200, "*Delivery*\n\nYour parcel arrives today between 12:00 and 14:00.");
+        m.id = "DEMOBUTTONS".into();
+        m.cards = vec![Card { buttons: vec![b("Track it", CardAct::Open("https://example.com/track".into())), b("Thanks!", CardAct::Reply), b("Copy code", CardAct::Copy("4821".into()))], ..Default::default() }];
+        c.upsert(m);
+        let mut m = mk(false, mom, 8 * day - 300, "👥 Invitation to join \"Cousins\"");
+        m.id = "DEMOINVITE".into();
+        m.text_in_card = true;
+        m.cards = vec![Card { title: "Cousins".into(), sub: "Group invitation".into(), jid: "1203630001@g.us".into(), person: true, buttons: vec![b("Join group", CardAct::Join { group: "1203630001@g.us".into(), code: "x".into(), expires: 0 })], ..Default::default() }];
+        c.upsert(m);
+        c.pin(PinnedMsg { id: "DEMOPLACE".into(), ts: now - day, until: now + 6 * day });
+        c.pin(PinnedMsg { id: "DEMOBUTTONS".into(), ts: now - day + 1, until: now + 6 * day });
+    }
     s.chats.insert(mom.into(), c);
 
     // more than the phone's 3 pins, pinned on this computer
@@ -219,7 +252,7 @@ pub fn store() -> Store {
     s
 }
 
-/// `--demo --live`: a stream of fake events (typing, messages, receipts) for chats in the
+/// `--demo --live`: a stream of fake events (typing, messages, receipts, reactions) for chats in the
 /// demo store.
 pub fn live_event(n: u32) -> Vec<crate::net::Net> {
     use crate::net::{Item, Net};
@@ -240,7 +273,10 @@ pub fn live_event(n: u32) -> Vec<crate::net::Net> {
         1 => vec![Net::Items { items: vec![(dana.clone(), Item::New(msg(&dana, &format!("message number {n} 🙂"))))], live: true }],
         2 => vec![Net::Typing { chat: fam.clone(), who: mom.clone(), on: true }],
         3 => vec![Net::Items { items: vec![(fam.clone(), Item::New(msg(&mom, &format!("family message {n}"))))], live: true }],
-        4 => vec![Net::Receipt { chat: dana.clone(), ids: vec!["DEMO0005".into()], status: Status::Read }],
+        4 => vec![
+            Net::Receipt { chat: dana.clone(), ids: vec!["DEMO0005".into()], status: Status::Read },
+            Net::Items { items: vec![(dana.clone(), Item::React { target: "DEMO0005".into(), who: dana.clone(), emoji: "😂".into() })], live: true },
+        ],
         _ => vec![Net::Items { items: vec![(mom.clone(), Item::New(msg(&mom, "📷")))], live: true }],
     }
 }

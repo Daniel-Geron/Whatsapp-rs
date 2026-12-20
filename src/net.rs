@@ -89,6 +89,10 @@ pub enum ChatAct {
     /// Disappearing messages timer in seconds (0 = off).
     Ephemeral(u32),
     Star { id: String, sender: String, from_me: bool, on: bool },
+    /// Pin a message for everyone in the chat (for 7 days) or unpin it.
+    PinMsg { id: String, sender: String, from_me: bool, on: bool },
+    /// Join the group (the chat this is done to) with an invitation from `admin`.
+    Join { code: String, expires: i64, admin: String },
     /// Delete a message on this device and the phone, not for anyone else.
     DeleteForMe { id: String, sender: String, from_me: bool, ts: i64 },
     /// Mark a chat read or unread on every device (the phone keeps its own unread mark).
@@ -108,6 +112,8 @@ pub enum Item {
     React { target: String, who: String, emoji: String },
     Edit { target: String, text: String },
     Revoke { target: String },
+    /// A message was pinned for everyone (until then) or unpinned (`until` 0).
+    Pinned(crate::store::PinnedMsg),
     /// The HD copy of a photo or video sent before it (WhatsApp sends a small one first).
     Hd { target: String, msg: Box<Msg> },
     /// An encrypted poll vote: (poll id, voter, payload, iv). Decrypted with the poll's secret.
@@ -459,23 +465,20 @@ impl Conn {
         });
     }
 
-    /// Sends read receipts: `ids` grouped by sender (groups need the sender).
-    pub fn mark_read(&self, chat: String, ids: Vec<(String, String)>) {
+    /// Sends read receipts for `(id, sender, via)` messages, back to the address each one
+    /// came from: its private ID (`via`) when it had one, else the chat (and, in groups, the
+    /// sender). Your phone matches the receipt to its own chat by that address.
+    pub fn mark_read(&self, chat: String, ids: Vec<(String, String, String)>) {
         let Some(client) = self.client() else { return };
         self.rt.spawn(async move {
-            let Ok(chat_jid) = chat.parse::<Jid>() else { return };
-            let mut by_sender: Vec<(String, Vec<String>)> = vec![];
-            for (id, sender) in ids {
-                match by_sender.iter_mut().find(|(s, _)| *s == sender) {
-                    Some((_, v)) => v.push(id),
-                    None => by_sender.push((sender, vec![id])),
-                }
-            }
-            for (sender, ids) in by_sender {
-                let sj = if chat_jid.is_group() { sender.parse::<Jid>().ok() } else { None };
+            for ((to, who), ids) in read_groups(&chat, ids) {
+                let Ok(to) = to.parse::<Jid>() else { continue };
+                let who = who.and_then(|w| w.parse::<Jid>().ok());
                 let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
                 for chunk in refs.chunks(50) {
-                    let _ = client.mark_as_read(&chat_jid, sj.as_ref(), chunk).await;
+                    if let Err(e) = client.mark_as_read(&to, who.as_ref(), chunk).await {
+                        log::warn!("read receipt: {e}");
+                    }
                 }
             }
         });
@@ -750,6 +753,26 @@ impl Conn {
                         let r = MessageRef::new(&j, mid, sj.as_ref(), *from_me).map_err(|e| s(&e))?;
                         if *on { client.chat_actions().star_message(&r).await } else { client.chat_actions().unstar_message(&r).await }.map_err(|e| s(&e))
                     }
+                    ChatAct::PinMsg { id, sender, from_me, on } => {
+                        let sj = sender.parse::<Jid>().ok();
+                        let mid = MessageId::try_from(id.as_str()).map_err(|e| s(&e))?;
+                        let r = MessageRef::new(&j, mid, sj.as_ref(), *from_me).map_err(|e| s(&e))?;
+                        if *on { client.pin_message(&r, Default::default()).await } else { client.unpin_message(&r).await }.map(|_| ()).map_err(|e| s(&e))
+                    }
+                    ChatAct::Join { code, expires, admin } => {
+                        use whatsapp_rust::wacore::iq::groups::JoinGroupResult as R;
+                        let admin = admin.parse::<Jid>().map_err(|e| s(&e))?;
+                        match client.groups().join_with_invite_v4(j.clone(), code, *expires, admin).await.map_err(|e| s(&e))? {
+                            R::Joined(g) => {
+                                let name = client.groups().fetch_metadata(&g).await.ok().and_then(|m| m.subject).unwrap_or_default();
+                                let _ = tx.send(Net::GroupCreated { jid: jid_str(&g), subject: name });
+                            }
+                            R::PendingApproval(_) => {
+                                let _ = tx.send(Net::Error("Asked to join. An admin has to approve it.".into()));
+                            }
+                        }
+                        Ok(())
+                    }
                     ChatAct::DeleteForMe { id, sender, from_me, ts } => {
                         let sj = sender.parse::<Jid>().ok();
                         let mid = MessageId::try_from(id.as_str()).map_err(|e| s(&e))?;
@@ -782,6 +805,9 @@ impl Conn {
                     ChatAct::Remove(_) => "remove the member",
                     ChatAct::Ephemeral(_) => "change disappearing messages",
                     ChatAct::Star { .. } => "star the message",
+                    ChatAct::PinMsg { on: true, .. } => "pin the message",
+                    ChatAct::PinMsg { on: false, .. } => "unpin the message",
+                    ChatAct::Join { .. } => "join the group",
                     ChatAct::DeleteForMe { .. } => "delete the message on your phone",
                     ChatAct::MarkRead { read: true, .. } => "mark the chat as read on your phone",
                     ChatAct::MarkRead { read: false, .. } => "mark the chat as unread on your phone",
@@ -817,14 +843,15 @@ impl Conn {
         });
     }
 
-    /// Forwards messages: `msgs` are (encoded message or empty, text). Shows each copy
-    /// in the target chat right away.
-    pub fn forward(&self, targets: Vec<String>, msgs: Vec<(Vec<u8>, String)>) {
+    /// Forwards messages: `msgs` are (encoded message or empty, text), `targets` are chats
+    /// with their disappearing-message timer, and `note` (if any) follows as a message of
+    /// our own. Shows each copy in the target chat right away.
+    pub fn forward(&self, targets: Vec<(String, u32)>, msgs: Vec<(Vec<u8>, String)>, note: String) {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         self.rt.spawn(async move {
-            for chat in targets {
+            for (chat, ephemeral) in targets {
                 for (proto, text) in &msgs {
                     let mut m = if proto.is_empty() {
                         let mut ctx = wa::ContextInfo::default();
@@ -842,11 +869,33 @@ impl Conn {
                         local.status = Status::Pending;
                         let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(local))], live: false });
                     }
-                    let error = send_with_id(&client, &chat, id.clone(), m, 0).await.err();
+                    wake();
+                    let error = send_with_id(&client, &chat, id.clone(), m, ephemeral).await.err();
                     let _ = tx.send(Net::Sent { chat: chat.clone(), id, error });
                     wake();
                 }
+                if !note.is_empty() {
+                    let id = client.generate_message_id().to_string();
+                    let local = Msg { id: id.clone(), from_me: true, ts: now(), text: note.clone(), status: Status::Pending, ..Default::default() };
+                    let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(local))], live: false });
+                    wake();
+                    let error = send_with_id(&client, &chat, id.clone(), wa::Message::text(note.clone()), ephemeral).await.err();
+                    let _ = tx.send(Net::Sent { chat, id, error });
+                    wake();
+                }
             }
+        });
+    }
+
+    /// Sends a ready-made message (already shown in the chat as `id`).
+    pub fn send_raw(&self, chat: String, id: String, msg: wa::Message, ephemeral: u32) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let error = send_with_id(&client, &chat, id.clone(), msg, ephemeral).await.err();
+            let _ = tx.send(Net::Sent { chat, id, error });
+            wake();
         });
     }
 
@@ -1113,7 +1162,7 @@ fn mark_forwarded(m: &mut wa::Message) {
         e.text = Some(t);
         m.extended_text_message = MessageField::some(e);
     }
-    fwd!(extended_text_message, image_message, video_message, audio_message, document_message, sticker_message, location_message, contact_message);
+    fwd!(extended_text_message, image_message, video_message, audio_message, document_message, sticker_message, location_message, contact_message, contacts_array_message);
 }
 
 async fn send_with_id(client: &Client, chat: &str, id: String, msg: wa::Message, ephemeral: u32) -> Result<(), String> {
@@ -1153,6 +1202,24 @@ pub fn mime_for(name: &str) -> &'static str {
 }
 
 // ------------------------------------------------------------------ events
+
+/// Read receipts grouped by where they go: (chat to address, group member) -> ids.
+fn read_groups(chat: &str, ids: Vec<(String, String, String)>) -> Vec<((String, Option<String>), Vec<String>)> {
+    let group = chat.ends_with("@g.us");
+    let mut out: Vec<((String, Option<String>), Vec<String>)> = vec![];
+    for (id, sender, via) in ids {
+        let key = if group {
+            (chat.to_string(), Some(if via.is_empty() { sender } else { via }))
+        } else {
+            (if via.is_empty() { chat.to_string() } else { via }, None)
+        };
+        match out.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => v.push(id),
+            None => out.push((key, vec![id])),
+        }
+    }
+    out
+}
 
 /// Tells the app a LID's phone number when the library knows it, so a receipt, reaction or
 /// read mark addressed to the LID lands in the phone-number chat, not a new empty one.
@@ -1265,6 +1332,29 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
             if !items.is_empty() {
                 emit(Net::Items { items, live });
             }
+        }
+        // a message this device can't read: view-once ones are only for the phone, others may
+        // come again after the sender's device is asked for them
+        Event::UndecryptableMessage(u) if u.decrypt_fail_mode != whatsapp_rust::types::events::DecryptFailMode::Hide => {
+            let src = &u.info.source;
+            let chat = jid_str(&src.chat);
+            if chat.ends_with("@broadcast") || chat.ends_with("@newsletter") {
+                return;
+            }
+            let once = u.unavailable_type == whatsapp_rust::types::events::UnavailableType::ViewOnce;
+            let msg = Msg {
+                id: u.info.id.to_string(),
+                from_me: src.is_from_me,
+                sender: if src.is_from_me { String::new() } else { jid_str(&src.sender) },
+                push_name: u.info.push_name.to_string(),
+                ts: u.info.timestamp.as_secs(),
+                kind: Kind::Other,
+                text: if once { "👁 View once message. Open WhatsApp on your phone to see it." } else { "⏳ Waiting for this message. This may take a while." }.into(),
+                status: if src.is_from_me { Status::Sent } else { Status::Delivered },
+                waiting: !once,
+                ..Default::default()
+            };
+            emit(Net::Items { items: vec![(chat, Item::New(msg))], live: true });
         }
         Event::Receipt(r) => {
             let status = match r.r#type {
@@ -1710,6 +1800,16 @@ fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, p
         let who = if from_me { "me".to_string() } else { sender };
         return Some(Item::React { target, who, emoji: r.text.clone().unwrap_or_default() });
     }
+    if let Some(p) = m.pin_in_chat_message.as_option() {
+        use wa::message::pin_in_chat_message::Type as T;
+        let id = p.key.as_option().and_then(|k| k.id.clone())?;
+        let secs = [m, msg].into_iter().find_map(|m| m.message_context_info.as_option()?.message_add_on_duration_in_secs).filter(|s| *s > 0).unwrap_or(7 * 86400);
+        let on = p.r#type == Some(T::PinForAll);
+        return Some(Item::Pinned(crate::store::PinnedMsg { id, ts, until: if on { ts + i64::from(secs) } else { 0 } }));
+    }
+    if let Some(inner) = m.comment_message.as_option().and_then(|c| c.message.as_option()) {
+        return convert(inner, id, from_me, sender, push_name, ts);
+    }
     // an edit can also arrive as `edited_message` wrapping a protocol message
     if let Some(e) = m.edited_message.as_option().and_then(|w| w.message.as_option()) {
         return convert(e, id, from_me, sender, push_name, ts);
@@ -1724,10 +1824,42 @@ fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, p
         &m.bot_forwarded_message,
         &m.poll_creation_message_v4,
         &m.question_message,
+        &m.bot_task_message,
+        &m.newsletter_scheduled_message,
     ] {
         if let Some(inner) = w.as_option().and_then(|f| f.message.as_option()) {
             return convert(inner, id, from_me, sender, push_name, ts);
         }
+    }
+
+    if let Some(x) = crate::kinds::read(m) {
+        // a photo or file at the top is an ordinary one with this text as its caption
+        let mut header = x.header;
+        if let Some(h) = &mut header {
+            let t = Some(x.text.clone());
+            if let Some(i) = h.image_message.as_option_mut() {
+                i.caption = t;
+            } else if let Some(v) = h.video_message.as_option_mut() {
+                v.caption = t;
+            } else if let Some(d) = h.document_message.as_option_mut() {
+                d.caption = t;
+            }
+        }
+        let mut out = match header.and_then(|h| convert_plain(&h, id.clone(), from_me, sender.clone(), push_name.clone(), ts)) {
+            Some(Item::New(m)) => m,
+            _ => Msg { id, from_me, sender, push_name, ts, kind: x.kind, ..Default::default() },
+        };
+        let (q, fwd) = ctx_quote(x.ctx.as_ref());
+        out.mentions = x.ctx.map(|c| c.mentioned_jid).unwrap_or_default();
+        (out.quote, out.forwarded) = (q, fwd);
+        out.text = x.text;
+        out.cards = x.cards;
+        out.text_in_card = x.text_in_card && !out.cards.is_empty();
+        out.raw = x.raw.map(|r| encode_base(&r)).unwrap_or_default();
+        if out.text.trim().is_empty() && out.cards.is_empty() && out.media.is_none() {
+            return Some(Item::New(unsupported(m, out)));
+        }
+        return Some(Item::New(out));
     }
 
     let mut out = Msg { id, from_me, sender, push_name, ts, ..Default::default() };
@@ -1796,22 +1928,8 @@ fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, p
         md.hash = s.file_sha256.as_ref().map(|h| hex(h)).unwrap_or_default();
         out.media = Some(md);
         ctx = s.context_info.as_option();
-    } else if let Some(l) = m.location_message.as_option().or(m.live_location_message.as_option().map(|_| unreachable_location())) {
-        out.kind = Kind::Location;
-        let (lat, lon) = (l.degrees_latitude.unwrap_or(0.0), l.degrees_longitude.unwrap_or(0.0));
-        let name = l.name.clone().unwrap_or_default();
-        out.text = if name.is_empty() { format!("https://maps.google.com/?q={lat},{lon}") } else { format!("{name}\nhttps://maps.google.com/?q={lat},{lon}") };
-        ctx = l.context_info.as_option();
-    } else if let Some(c) = m.contact_message.as_option() {
-        out.kind = Kind::Contact;
-        out.text = c.display_name.clone().unwrap_or_default();
-        ctx = c.context_info.as_option();
-    } else if let Some(c) = m.contacts_array_message.as_option() {
-        out.kind = Kind::Contact;
-        out.text = c.display_name.clone().unwrap_or_else(|| format!("{} contacts", c.contacts.len()));
-        ctx = None;
     } else if let Some(p) =
-        m.poll_creation_message.as_option().or(m.poll_creation_message_v2.as_option()).or(m.poll_creation_message_v3.as_option())
+        m.poll_creation_message.as_option().or(m.poll_creation_message_v2.as_option()).or(m.poll_creation_message_v3.as_option()).or(m.poll_creation_message_v5.as_option()).or(m.poll_creation_message_v6.as_option())
     {
         out.kind = Kind::Poll;
         let secret = msg
@@ -1865,37 +1983,11 @@ fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, p
         }
         out.text = t;
         ctx = e.context_info.as_option();
-    } else if let Some(g) = m.group_invite_message.as_option() {
-        let mut t = format!("👥 Invitation to join \"{}\"", g.group_name.clone().unwrap_or_default());
-        if let Some(c) = g.caption.clone().filter(|c| !c.is_empty()) {
-            t.push_str(&format!("
-{c}"));
-        }
-        t.push_str("
-Open WhatsApp on your phone to join.");
-        out.text = t;
-        ctx = None;
     } else if let Some(c) = m.scheduled_call_creation_message.as_option() {
         let when = c.scheduled_timestamp_ms.map(|ms| local_time(ms / 1000)).unwrap_or_default();
         out.text = format!("📞 Scheduled call: {}
 {when}", c.title.clone().unwrap_or_default());
         ctx = None;
-    } else if let Some(b) = m.buttons_message.as_option() {
-        out.text = [b.content_text.clone(), b.footer_text.clone()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("
-
-");
-        ctx = b.context_info.as_option();
-    } else if let Some(i) = m.interactive_message.as_option() {
-        out.text = i.body.as_option().and_then(|b| b.text.clone()).unwrap_or_default();
-        ctx = i.context_info.as_option();
-    } else if let Some(l) = m.list_message.as_option() {
-        out.text = [l.title.clone(), l.description.clone(), l.footer_text.clone()].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("
-
-");
-        ctx = l.context_info.as_option();
-    } else if let Some(t) = m.template_message.as_option() {
-        out.text = t.hydrated_template.as_option().and_then(|h| h.hydrated_content_text.clone()).unwrap_or_default();
-        ctx = t.context_info.as_option();
     } else if m.request_phone_number_message.is_set() {
         out.kind = Kind::System;
         out.text = "Asked for your phone number".into();
@@ -1912,30 +2004,25 @@ Open WhatsApp on your phone to join.");
         || m.secret_encrypted_message.is_set()
         || m.message_history_bundle.is_set()
         || m.message_history_notice.is_set()
-        || m.poll_result_snapshot_message.is_set()
+        || m.status_notification_message.is_set()
+        || m.split_payment_update_message.is_set()
+        || m.poll_add_option_message.is_set()
+        || m.group_root_key_share.is_set()
+        || m.root_secret_distribute_message.is_set()
+        || m.request_location_update_message.is_set()
         || m.sticker_sync_rmr_message.is_set()
     {
         // an album's photos, votes, encrypted reactions… arrive as messages of their own
         return None;
     } else if m.sender_key_distribution_message.is_set()
-
         || m.keep_in_chat_message.is_set()
-        || m.pin_in_chat_message.is_set()
         || m.message_context_info.is_set() && is_empty_content(m)
     {
         return None;
-    } else if m.call_log_messsage.is_set() {
-        out.kind = Kind::System;
-        out.text = "Call".into();
-        ctx = None;
     } else if is_empty_content(m) {
         return None;
     } else {
-        out.kind = Kind::Other;
-        let what = message_type(m);
-        log::warn!("unsupported message type {what}");
-        out.text = format!("This message ({what}) isn't supported here. Open WhatsApp on your phone to see it.");
-        ctx = None;
+        return Some(Item::New(unsupported(m, out)));
     }
     let (q, fwd) = ctx_quote(ctx);
     out.mentions = ctx.map(|c| c.mentioned_jid.clone()).unwrap_or_default();
@@ -1944,11 +2031,13 @@ Open WhatsApp on your phone to join.");
     Some(Item::New(out))
 }
 
-/// Never called: `live_location_message` has a different type, so it is handled by mapping
-/// it to "no location" above. Kept to make the `or` chain type-check.
-fn unreachable_location() -> &'static wa::message::LocationMessage {
-    static EMPTY: std::sync::OnceLock<wa::message::LocationMessage> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(Default::default)
+/// Says what kind of message it is that can't be shown.
+fn unsupported(m: &wa::Message, mut out: Msg) -> Msg {
+    let what = message_type(m);
+    log::warn!("unsupported message type {what}");
+    out.kind = Kind::Other;
+    out.text = format!("This message ({what}) isn't supported here. Open WhatsApp on your phone to see it.");
+    out
 }
 
 /// The name of the first field set in a message, to say what an unsupported one is.
@@ -1963,7 +2052,7 @@ fn message_type(m: &wa::Message) -> String {
     }
 }
 
-fn local_time(secs: i64) -> String {
+pub fn local_time(secs: i64) -> String {
     use chrono::TimeZone;
     chrono::Local.timestamp_opt(secs, 0).single().map(|t| t.format("%a %d %b %Y, %H:%M").to_string()).unwrap_or_default()
 }
@@ -1978,6 +2067,19 @@ fn is_empty_content(m: &wa::Message) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn read_receipts_go_back_where_messages_came_from() {
+        use super::read_groups;
+        let m = |id: &str, s: &str, v: &str| (id.to_string(), s.to_string(), v.to_string());
+        // a chat shown under the number, with messages that came from the private ID
+        let g = read_groups("1@s.whatsapp.net", vec![m("a", "", "9@lid"), m("b", "", ""), m("c", "", "9@lid")]);
+        assert_eq!(g, vec![(("9@lid".into(), None), vec!["a".into(), "c".into()]), (("1@s.whatsapp.net".into(), None), vec!["b".into()])]);
+        // groups: the chat stays, the member is the address they wrote from
+        let g = read_groups("5@g.us", vec![m("a", "1@s.whatsapp.net", "9@lid"), m("b", "2@s.whatsapp.net", "")]);
+        assert_eq!(g[0], (("5@g.us".into(), Some("9@lid".into())), vec!["a".into()]));
+        assert_eq!(g[1], (("5@g.us".into(), Some("2@s.whatsapp.net".into())), vec!["b".into()]));
+    }
+
     #[test]
     fn history_receipts_give_the_ticks() {
         use super::{receipts_status, wa, Status};
@@ -2084,11 +2186,61 @@ mod tests {
     #[test]
     fn unsupported_types_are_named() {
         let mut m = wa::Message::default();
-        let mut n = wa::message::NewsletterAdminInviteMessage::default();
-        n.newsletter_name = Some("News".into());
-        m.newsletter_admin_invite_message = MessageField::some(n);
+        let mut c = wa::message::Call::default();
+        c.call_reason = Some("testing".into());
+        m.call = MessageField::some(c);
         let (k, t) = text_of(&m).unwrap();
         assert_eq!(k, Kind::Other);
-        assert!(t.contains("newsletter"), "{t}");
+        assert!(t.contains("(call)"), "{t}");
+    }
+
+    #[test]
+    fn business_messages_keep_their_picture_text_and_buttons() {
+        use crate::store::CardAct;
+        use wa::hydrated_template_button::{HydratedButton as B, HydratedQuickReplyButton, HydratedURLButton};
+        use wa::message::template_message::{hydrated_four_row_template::Title, HydratedFourRowTemplate};
+        let mut h = HydratedFourRowTemplate::default();
+        h.title = Some(Title::ImageMessage(Default::default()));
+        h.hydrated_content_text = Some("Your order is ready".into());
+        let mut q = HydratedQuickReplyButton::default();
+        q.display_text = Some("Thanks".into());
+        let mut u = HydratedURLButton::default();
+        (u.display_text, u.url) = (Some("Track".into()), Some("https://example.com/t".into()));
+        for b in [B::QuickReplyButton(Box::new(q)), B::UrlButton(Box::new(u))] {
+            let mut x = wa::HydratedTemplateButton::default();
+            x.hydrated_button = Some(b);
+            h.hydrated_buttons.push(x);
+        }
+        let mut t = wa::message::TemplateMessage::default();
+        t.hydrated_template = MessageField::some(h);
+        let mut m = wa::Message::default();
+        m.template_message = MessageField::some(t);
+        let Some(Item::New(m)) = convert(&m, "X".into(), false, "a@s.whatsapp.net".into(), String::new(), 1) else { panic!() };
+        assert_eq!((m.kind, m.text.as_str()), (Kind::Image, "Your order is ready"));
+        let acts: Vec<&CardAct> = m.cards[0].buttons.iter().map(|b| &b.act).collect();
+        assert_eq!(acts, [&CardAct::Reply, &CardAct::Open("https://example.com/t".into())]);
+        // the picture alone can be downloaded and forwarded, with the text as its caption
+        let inner = wa::Message::decode_from_slice(&m.media.unwrap().proto).unwrap();
+        assert_eq!(inner.image_message.as_option().unwrap().caption.as_deref(), Some("Your order is ready"));
+    }
+
+    #[test]
+    fn pins_say_what_and_until_when() {
+        use wa::message::pin_in_chat_message::Type as T;
+        let make = |t: T| {
+            let mut p = wa::message::PinInChatMessage::default();
+            let mut k = wa::MessageKey::default();
+            k.id = Some("TARGET".into());
+            p.key = MessageField::some(k);
+            p.r#type = Some(t);
+            let mut m = wa::Message::default();
+            m.pin_in_chat_message = MessageField::some(p);
+            match convert(&m, "X".into(), false, "a@s.whatsapp.net".into(), String::new(), 100) {
+                Some(Item::Pinned(p)) => (p.id, p.until),
+                _ => panic!(),
+            }
+        };
+        assert_eq!(make(T::PinForAll), ("TARGET".into(), 100 + 7 * 86400));
+        assert_eq!(make(T::UnpinForAll), ("TARGET".into(), 0));
     }
 }

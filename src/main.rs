@@ -9,6 +9,7 @@ mod demo;
 mod docview;
 mod icon;
 mod format;
+mod kinds;
 mod links;
 mod media;
 mod motion;

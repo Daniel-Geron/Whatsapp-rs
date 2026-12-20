@@ -46,15 +46,18 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **Voice messages:** play them in the chat with a waveform you can click to jump, and 1× / 1.5× / 2× speed. With the message box empty, the send button becomes a microphone: click it to **record** one, then send (Enter) or throw it away (Esc).
 - **Polls:** see the options, live vote counts and who voted (hover an option), and click to vote. **+** → *Poll* creates one, with one or several answers allowed.
 - **Stickers:** stickers in chats show as real images (downloaded once and kept in a local cache). The picker next to the emoji button has a **Stickers** tab with your **favorite stickers from the phone**, the ones you sent recently and the ones you got in chats; click one to send it. Right-click a sticker to add it to or remove it from favorites (favorites added here stay on this computer). Animated stickers play when they come into view (for a few seconds, at least once through) and again when you hover them; in the picker they play while hovered.
-- **Star and forward:** right-click a message → *Star* (⋯ → *Starred messages* lists them) or *Forward* to one or more chats.
-- **More message types:** events, group invitations, scheduled calls, round video messages, photos sent as an album, documents with a caption, business messages with buttons. Anything still unsupported says what type it is.
+- **Star and forward:** right-click a message → *Star* (⋯ → *Starred messages* lists them) or *Forward*. The forward window shows what you're sending, searches chats and contacts, works from the keyboard, and can send a note along.
+- **Pinned messages:** right-click a message → *Pin for everyone*. Pinned messages show in a bar at the top of the chat; click it to jump to them.
+- **Contacts and places:** shared contacts show as cards (message them or copy the number), and **+** → *Contact* sends one. Locations show a map picture and open in Google Maps.
+- **More message types:** business messages with buttons, lists and products, orders, payments, events, group invitations (with a Join button), channel invitations, scheduled calls, call logs, music, sticker packs, round video messages, photos sent as an album and documents with a caption. View-once messages say to open them on your phone. Anything still unsupported says what type it is.
 - **Right-to-left text:** Hebrew and Arabic are right-aligned, and mixed Hebrew/English lines are in the right order.
-- **Media, inside the app:** photos and videos show sharp in the chat (downloaded in the background, like on the phone; videos over 16 MB wait for a click), and a copy sent in HD replaces the first, smaller one. Click to open photos, stickers, **videos** (with play/pause, a seek bar, Space and ←/→), **GIFs** (on a loop), **PDFs** and text files in a full-window viewer; music sent as a file plays in the chat like a voice message. Other files open in their own app. Nothing goes to *Downloads* unless you ask (the viewer's download button, or right-click → *Save to Downloads*). Received programs (`.exe`, scripts, shortcuts…) are never run from a click: they're saved and shown in their folder.
-- **Keyboard:** Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / PageUp) go to the next or previous chat, Ctrl+F searches, and ↑ in an empty message box edits your last message.
+- **Media, inside the app:** photos and videos show sharp in the chat (downloaded in the background, like on the phone; videos over 16 MB wait for a click), and a copy sent in HD replaces the first, smaller one. Click to open photos, stickers, **videos** (with play/pause, a seek bar, Space and ←/→), **GIFs** (on a loop), **PDFs** and text files in a full-window viewer (the mouse wheel zooms photos); music sent as a file plays in the chat like a voice message. Other files open in their own app. Nothing goes to *Downloads* unless you ask (the viewer's download button, or right-click → *Save to Downloads*). Received programs (`.exe`, scripts, shortcuts…) are never run from a click: they're saved and shown in their folder.
+- **Keyboard:** Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / PageUp) go to the next or previous chat, Ctrl+F searches in the open chat and Ctrl+Shift+F everywhere, and ↑ in an empty message box edits your last message.
 - **Selectable text:** drag across a message (Hebrew too), double-click a word (and drag on to add words) or triple-click a paragraph, Shift+click to extend, then Ctrl+C or right-click → *Copy*.
 
 **Your chats**
-- **Chat list** like WhatsApp Web: pinned chats on top, unread badges, muted and pinned icons, read ticks and a preview of the last message, *typing…*, an **Archived** folder, the **All / Unread / Groups** filters and search.
+- **Drafts:** text you haven't sent stays in its chat, shows in the chat list and is kept when you restart.
+- **Chat list** like WhatsApp Web: pinned chats on top, unread badges, muted and pinned icons, read ticks and a preview of the last message or reaction, *typing…*, an **Archived** folder, the **All / Unread / Groups** filters and search.
 - **New chat:** the pencil button next to ⋯ lists your contacts; search by name or number, or start a **new group**.
 - **Unlimited pins:** right-click a chat → *Pin chat*. Pins made here are kept on this computer, so there is no limit of 3; chats pinned on your phone show as pinned too. Unpinning one of those also unpins it on the phone. Right-click a pinned chat → *Move up* / *Move down* to put your pins in your own order.
 - **Archive and mute:** right-click a chat → *Archive chat* / *Mute notifications* (synced with your phone).
@@ -67,7 +70,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **History sync:** your recent chats and messages come from the phone when you link.
 - **Read receipts** are sent when you open a chat, which opens at an *N unread messages* line when you have a lot to catch up on; read state, pins, mutes and archive status stay in sync with your phone.
 - **Profile pictures** in full quality, fetched as chats scroll into view and cached for two days.
-- **Windows notifications** for new messages while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of six built-in ones (Pop, Ding, Chime, Bubble, Marimba, Soft bell) or your own `.wav` / `.mp3`. Each chat can also have **its own sound**: right-click it → *Notification sound*, or use the chat's info panel.
+- **Windows notifications** for new messages, and reactions to yours, while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of 14 built-in ones or your own `.wav` / `.mp3`. Each chat can also have **its own sound**: right-click it → *Notification sound*, or use the chat's info panel.
 - **Background notifications** (optional, ⋯ menu): closing the window keeps the app in the system tray so notifications keep coming, and it starts in the tray when you sign in to Windows. Click the tray icon to reopen it; right-click → *Quit*.
 - **Media volume:** a slider in the ⋯ menu for voice messages, audio and videos, separate from notification sounds.
 - **Online only while you're here:** contacts see you online while the window is in front, and offline 30 seconds after you switch away, so your phone keeps notifying you as usual.
@@ -135,6 +138,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | File | Purpose |
 |---|---|
 | `src/net.rs` | the connection: runs the protocol library, turns its events into plain values for the UI, runs sends, downloads, receipts |
+| `src/kinds.rs` | reads the less common message types: contacts, locations, business messages, invitations and more |
 | `src/store.rs` | local chats, contacts and messages, saved as JSON |
 | `src/app.rs` | the window: QR screen, chat list, conversation, composer, photo viewer |
 | `src/links.rs` | finding links in text, fetching link previews |

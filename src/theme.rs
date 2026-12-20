@@ -21,6 +21,7 @@ pub mod icon {
     pub const EMOJI: &str = "\u{E76E}";
     pub const BACK: &str = "\u{E72B}";
     pub const DOWN: &str = "\u{E70D}";
+    pub const UP: &str = "\u{E70E}";
     pub const MUTE: &str = "\u{E74F}";
     pub const BELL: &str = "\u{E767}";
     pub const ARCHIVE: &str = "\u{E7B8}";

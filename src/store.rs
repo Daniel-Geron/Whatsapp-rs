@@ -99,6 +99,11 @@ pub struct Msg {
     /// Author (user JID without device), empty for our own messages.
     #[serde(default)]
     pub sender: String,
+    /// The private ID (LID) the message came from, when the chat or sender is shown under a
+    /// phone number instead. Read receipts must go back to this address, or the phone can't
+    /// match them to its chat and keeps the messages unread.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub via: String,
     #[serde(default)]
     pub push_name: String,
     /// Unix seconds.
@@ -129,9 +134,69 @@ pub struct Msg {
     /// The preview card of a link in the text (made by the sender's app).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<LinkPreview>,
+    /// Boxes under the text: contacts, places, invitations, buttons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<Card>,
+    /// The cards say it all; the text is only for previews and searching.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_in_card: bool,
+    /// Contacts and places: the encoded message, for forwarding.
+    #[serde(default, with = "b64", skip_serializing_if = "Vec::is_empty")]
+    pub raw: Vec<u8>,
+    /// Couldn't be decrypted yet; the real message takes its place when it comes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
     /// People @mentioned in the text (their JIDs; the text has "@" + the JID's number).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+}
+
+/// A box in a message: a contact, a place, an invitation, or just buttons (see `kinds.rs`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Card {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sub: String,
+    /// Small JPEG picture.
+    #[serde(default, with = "b64", skip_serializing_if = "Vec::is_empty")]
+    pub thumb: Vec<u8>,
+    /// The picture is a map: shown wide across the top, with a pin in the middle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map: bool,
+    /// A person: shown with a profile picture (theirs, if `jid` is known).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub jid: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<CardButton>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CardButton {
+    pub label: String,
+    pub act: CardAct,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum CardAct {
+    /// Opens a web page.
+    Open(String),
+    /// Opens a chat with this person.
+    Chat(String),
+    Copy(String),
+    /// Answers with the button's text.
+    Reply,
+    Join { group: String, code: String, expires: i64 },
+}
+
+/// A message pinned to the top of a chat, or unpinned again (`until` 0).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct PinnedMsg {
+    pub id: String,
+    pub ts: i64,
+    pub until: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -198,7 +263,12 @@ impl Msg {
             Kind::Poll => "📊 Poll",
             _ => "",
         };
-        let text = crate::format::plain(self.text.lines().next().unwrap_or("").trim());
+        // the whole message, lines joined (long ones are cut where they're shown)
+        let mut text = crate::format::plain(&self.text.split_whitespace().collect::<Vec<_>>().join(" "));
+        if let Some((i, _)) = text.char_indices().nth(400) {
+            text.truncate(i);
+            text.push('…');
+        }
         let text = text.as_str();
         match (label.is_empty(), text.is_empty()) {
             (true, _) => text.to_string(),
@@ -212,6 +282,16 @@ impl Msg {
             (false, false) => format!("{} {}", label.split(' ').next().unwrap_or(""), text),
         }
     }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Reacted {
+    /// "me" or the person's JID.
+    pub who: String,
+    pub emoji: String,
+    /// The message reacted to.
+    pub target: String,
+    pub ts: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -235,6 +315,9 @@ pub struct Chat {
     pub hidden: bool,
     #[serde(default)]
     pub archived: bool,
+    /// Messages pinned for everyone in the chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<PinnedMsg>,
     /// Muted until (unix secs); -1 = forever; 0 = not muted.
     #[serde(default)]
     pub muted_until: i64,
@@ -252,6 +335,9 @@ pub struct Chat {
     /// Messages deleted for me: history sync must not bring them back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted: Vec<String>,
+    /// The latest reaction, shown in the chat list until a newer message comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<Reacted>,
     /// Typing indicator: (who, until unix secs). Not saved.
     #[serde(skip)]
     pub typing: Option<(String, i64)>,
@@ -274,6 +360,24 @@ impl Chat {
 
     pub fn sort_ts(&self) -> i64 {
         self.messages.last().map_or(self.last_ts, |m| m.ts.max(self.last_ts))
+    }
+
+    /// Pins or unpins a message. Whatever happened last wins, in whichever order it's heard of.
+    pub fn pin(&mut self, p: PinnedMsg) {
+        match self.pins.iter_mut().find(|x| x.id == p.id) {
+            Some(x) if x.ts > p.ts => {}
+            Some(x) => *x = p,
+            None => self.pins.push(p),
+        }
+        self.pins.sort_by_key(|p| p.ts);
+        let extra = self.pins.len().saturating_sub(20);
+        self.pins.drain(..extra);
+    }
+
+    /// The (up to 3) messages pinned now that are still here, oldest pin first.
+    pub fn pinned_now(&self, now: i64) -> Vec<String> {
+        let v: Vec<String> = self.pins.iter().filter(|p| p.until > now && self.find(&p.id).is_some_and(|i| !self.messages[i].revoked)).map(|p| p.id.clone()).collect();
+        v[v.len().saturating_sub(3)..].to_vec()
     }
 
     pub fn find(&self, id: &str) -> Option<usize> {
@@ -317,6 +421,14 @@ impl Chat {
             return false;
         }
         if let Some(i) = self.find(&m.id) {
+            if m.waiting {
+                return false;
+            }
+            if self.messages[i].waiting {
+                // counts as new: this is when there's something to read
+                self.messages.remove(i);
+                return self.upsert(m);
+            }
             let old = &mut self.messages[i];
             // keep things learned later (receipts, reactions, edits, downloads)
             let status = old.status.max(m.status);
@@ -324,7 +436,11 @@ impl Chat {
             let local = old.media.as_mut().and_then(|x| x.local.take());
             let hd = old.media.take().filter(|x| x.hd);
             let (edited, revoked, text) = (old.edited, old.revoked, std::mem::take(&mut old.text));
+            let via = std::mem::take(&mut old.via);
             *old = m;
+            if old.via.is_empty() {
+                old.via = via;
+            }
             old.status = status;
             if old.reactions.is_empty() {
                 old.reactions = reactions;
@@ -385,6 +501,11 @@ pub struct Store {
     /// existed here never got them).
     #[serde(default)]
     pub stickers_synced: bool,
+    /// Messages typed but not sent yet, per chat, and the "@Name"s picked in them.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub drafts: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub draft_mentions: HashMap<String, Vec<(String, String)>>,
     #[serde(skip)]
     pub dirty: bool,
 }
@@ -487,6 +608,11 @@ impl Store {
             }
         }
         jid.to_string()
+    }
+
+    /// The private ID (LID) known for a phone-number JID.
+    pub fn lid_of(&self, pn: &str) -> Option<&str> {
+        self.lid_pn.iter().find(|(_, p)| p.as_str() == pn).map(|(l, _)| l.as_str())
     }
 
     pub fn learn_lid(&mut self, lid: &str, pn: &str) {
@@ -667,6 +793,33 @@ mod tests {
         assert_eq!(s.canon_reactor("6@lid"), "me");
         assert_eq!(s.canon_reactor("5@s.whatsapp.net"), "me");
         assert_eq!(s.canon_reactor("1@lid"), "972@s.whatsapp.net");
+    }
+
+    #[test]
+    fn a_waiting_message_makes_room_for_the_real_one() {
+        let mut c = Chat::default();
+        assert!(c.upsert(Msg { waiting: true, ..msg("a", 5) }));
+        assert!(c.upsert(Msg { text: "hi".into(), ..msg("a", 5) }));
+        // a late notice doesn't replace it
+        assert!(!c.upsert(Msg { waiting: true, ..msg("a", 5) }));
+        assert_eq!((c.messages.len(), c.messages[0].text.as_str()), (1, "hi"));
+    }
+
+    #[test]
+    fn pins_follow_whatever_came_last() {
+        let mut c = Chat::default();
+        for i in ["a", "b", "c", "d"] {
+            c.upsert(msg(i, 1));
+        }
+        let pin = |id: &str, ts: i64, until: i64| PinnedMsg { id: id.into(), ts, until };
+        c.pin(pin("a", 10, 0));
+        c.pin(pin("a", 5, 100)); // pinned before it was unpinned
+        assert!(c.pinned_now(50).is_empty());
+        for (i, id) in ["a", "b", "c", "d", "gone"].iter().enumerate() {
+            c.pin(pin(id, 20 + i as i64, 100));
+        }
+        assert_eq!(c.pinned_now(50), vec!["b", "c", "d"]);
+        assert!(c.pinned_now(200).is_empty());
     }
 
     #[test]
