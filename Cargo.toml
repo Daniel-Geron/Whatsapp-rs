@@ -45,12 +45,21 @@ windows = { version = "0.62", default-features = false, features = ["std", "Data
 egui = { path = "vendor/egui-0.38.0" }
 whatsapp-rust = { path = "vendor/whatsapp-rust-0.8.0" }
 
+# Everyday builds: thin LTO over 16 codegen units uses every CPU core, so a rebuild takes
+# a minute or two instead of 5-6 (the WhatsApp protocol code is large).
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = true
 panic = "unwind"
+
+# Published releases (`.\build.ps1 -Dist`, target\dist\whatsapp.exe): the whole program
+# optimised as one piece. Slower to build, a little smaller and faster.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 [profile.dev.package."*"]
 opt-level = 2

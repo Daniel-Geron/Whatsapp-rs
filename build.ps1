@@ -2,10 +2,10 @@
 # Needs Rust (https://rustup.rs) and the MSVC C++ build tools.
 # Picks a Visual Studio install that actually has the x64 desktop libraries, which
 # avoids "LNK1104: cannot open file 'msvcrt.lib'" when another install lacks them.
-param([string]$Command = "build", [switch]$Debug)
+param([string]$Command = "build", [switch]$Debug, [switch]$Dist)
 $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
 if (-not (Test-Path $cargo)) { $cargo = "cargo" }
-$profile = if ($Debug -or $Command -eq "test") { "" } else { "--release" }
+$profile = if ($Debug -or $Command -eq "test") { "" } elseif ($Dist) { "--profile dist" } else { "--release" }
 
 $vcvars = $null
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"

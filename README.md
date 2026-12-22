@@ -14,8 +14,8 @@
 
   <p>
     <a href="https://github.com/Daniel-Geron/Whatsapp-rs/releases/latest">Download</a> ·
-    <a href="#features">Features</a> ·
     <a href="#screenshots">Screenshots</a> ·
+    <a href="#features">Features</a> ·
     <a href="#building">Build from source</a> ·
     <a href="#your-data">Your data</a> ·
     <a href="#legal">Legal</a>
@@ -25,6 +25,18 @@
 <p align="center">
   <img src="docs/readme/hero.jpg" alt="WhatsApp-rs in light and dark mode: a chat with a photo, a sticker and a voice message, a group chat with a poll next to the group info panel, and a location message with a map" width="100%">
 </p>
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/readme/features.jpg" alt="Voice messages with a waveform, a poll with vote counts, the group info panel, the forward window, a location, a message with buttons and a group invitation, the sticker picker, the Create poll dialog, the new chat panel and the start screen with keyboard shortcuts" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/readme/light-dark.jpg" alt="The same group chat in light and dark mode" width="100%">
+</p>
+
+<sub>All screenshots use the built-in demo mode (`--demo`): the people, numbers and messages are made up.</sub>
 
 > [!WARNING]
 > **This is an unofficial client.** It is not made, endorsed or supported by WhatsApp or Meta. WhatsApp's Terms of Service don't allow unofficial clients, so using it may get your account restricted or banned. Read [Legal](#legal) before you use it, and use it at your own risk.
@@ -82,18 +94,6 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 
 Not yet: voice/video calls, status updates, channels, and linking by phone number instead of QR.
 
-## Screenshots
-
-<p align="center">
-  <img src="docs/readme/features.jpg" alt="Voice messages with a waveform, a poll with vote counts, the group info panel, the forward window, a location, a message with buttons and a group invitation, the sticker picker, the Create poll dialog, the new chat panel and the start screen with keyboard shortcuts" width="100%">
-</p>
-
-<p align="center">
-  <img src="docs/readme/light-dark.jpg" alt="The same group chat in light and dark mode" width="100%">
-</p>
-
-<sub>All screenshots use the built-in demo mode (`--demo`): the people, numbers and messages are made up.</sub>
-
 ## Download
 
 Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/11, x64). Nothing to install: run it and scan the QR code from inside WhatsApp on your phone (⋮ or Settings → Linked devices → Link a device). The phone's camera app can't read it.
@@ -101,7 +101,8 @@ Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/
 ## Building
 
 ```powershell
-.\build.ps1             # builds target\release\whatsapp.exe
+.\build.ps1             # builds target\release\whatsapp.exe (a minute or two)
+.\build.ps1 -Dist       # fully optimised, as published: target\dist\whatsapp.exe (about 6 minutes)
 .\target\release\whatsapp.exe
 .\target\release\whatsapp.exe --demo   # made-up chats, no phone needed
 ```
