@@ -80,8 +80,8 @@ pub struct ChatInfo {
 #[derive(Clone, Debug)]
 pub enum ChatAct {
     Archive(bool),
-    /// Mute forever / unmute.
-    Mute(bool),
+    /// Mute until this time (-1 = always, 0 = unmute).
+    Mute(i64),
     Block(bool),
     Leave,
     Add(Vec<String>),
@@ -733,8 +733,9 @@ impl Conn {
                 match &act {
                     ChatAct::Archive(true) => client.chat_actions().archive_chat(&j, None).await.map_err(|e| s(&e)),
                     ChatAct::Archive(false) => client.chat_actions().unarchive_chat(&j, None).await.map_err(|e| s(&e)),
-                    ChatAct::Mute(true) => client.chat_actions().mute_chat(&j).await.map_err(|e| s(&e)),
-                    ChatAct::Mute(false) => client.chat_actions().unmute_chat(&j).await.map_err(|e| s(&e)),
+                    ChatAct::Mute(-1) => client.chat_actions().mute_chat(&j).await.map_err(|e| s(&e)),
+                    ChatAct::Mute(0) => client.chat_actions().unmute_chat(&j).await.map_err(|e| s(&e)),
+                    ChatAct::Mute(until) => client.chat_actions().mute_chat_until(&j, until * 1000).await.map_err(|e| s(&e)),
                     ChatAct::Block(true) => client.blocking().block(&j).await.map_err(|e| s(&e)),
                     ChatAct::Block(false) => client.blocking().unblock(&j).await.map_err(|e| s(&e)),
                     ChatAct::Leave => client.groups().leave(j).await.map_err(|e| s(&e)),

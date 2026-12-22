@@ -465,6 +465,103 @@ fn media_gain() -> f32 {
     v * v
 }
 
+/// Plays a sound faster without raising its pitch (WSOLA): the output is made of short slices
+/// of the original at its own speed, each fading into the next. The next slice is taken from
+/// about where playback should be by then, moved a little so its waves line up with the ones
+/// playing. At 1x the slices join seamlessly, so the output is the original.
+struct Stretch {
+    /// The slice fading out and the one fading in, as positions in source frames.
+    from: f64,
+    to: f64,
+    /// How far into the fade, in source frames.
+    at: f64,
+    /// Length of a fade (20 ms) and how far a slice may be moved (10 ms), in source frames.
+    hop: usize,
+    reach: usize,
+}
+
+impl Stretch {
+    fn new(pcm: &Pcm, pos: f64) -> Stretch {
+        let hop = (pcm.rate as usize / 50).max(8);
+        Stretch { from: pos, to: pos, at: 0.0, hop, reach: hop / 2 }
+    }
+
+    /// Playback jumped (the waveform was clicked): fade over to there.
+    fn jump(&mut self, pos: f64) {
+        self.from = self.to + self.at;
+        self.to = pos;
+        self.at = 0.0;
+    }
+
+    /// One channel's sample at the current point.
+    fn sample(&self, pcm: &Pcm, ch: usize) -> f32 {
+        let a = lerp_at(pcm, self.from + self.at, ch);
+        if self.from == self.to {
+            return a;
+        }
+        let k = 0.5 - 0.5 * (std::f32::consts::PI * (self.at / self.hop as f64) as f32).cos();
+        a + (lerp_at(pcm, self.to + self.at, ch) - a) * k
+    }
+
+    /// Moves on by `step` source frames; `pos` is where playback should be by then.
+    fn advance(&mut self, pcm: &Pcm, step: f64, pos: f64) {
+        self.at += step;
+        if self.at >= self.hop as f64 {
+            self.at -= self.hop as f64;
+            // what would come next if nothing were skipped
+            self.from = self.to + self.hop as f64;
+            self.to = if (self.from + self.at - pos).abs() <= self.reach as f64 { self.from } else { self.best_match(pcm, pos - self.at) };
+        }
+    }
+
+    /// The place near `want` that looks most like what follows at `self.from`.
+    fn best_match(&self, pcm: &Pcm, want: f64) -> f64 {
+        let ch = pcm.channels.max(1);
+        let frames = pcm.samples.len() / ch;
+        let from = self.from.max(0.0) as usize;
+        let want = want.max(0.0) as usize;
+        if from + self.hop >= frames || want + self.reach + self.hop >= frames {
+            return want as f64;
+        }
+        let mono = |i: usize| if ch == 1 { pcm.samples[i] } else { pcm.samples[i * ch] + pcm.samples[i * ch + 1] };
+        let score = |start: usize, skip: usize| {
+            let (mut dot, mut energy) = (0.0f32, 1e-6f32);
+            for i in (0..self.hop).step_by(skip) {
+                let v = mono(start + i);
+                dot += mono(from + i) * v;
+                energy += v * v;
+            }
+            dot / energy.sqrt()
+        };
+        let best = |lo: usize, hi: usize, by: usize, skip: usize| {
+            let mut top = (want.clamp(lo, hi), f32::MIN);
+            for c in (lo..=hi).step_by(by) {
+                let v = score(c, skip);
+                if v > top.1 {
+                    top = (c, v);
+                }
+            }
+            top.0
+        };
+        // roughly first, then exactly around the best place
+        let (lo, hi) = (want.saturating_sub(self.reach), want + self.reach);
+        let c = best(lo, hi, 4, 4);
+        // the fraction keeps both slices on the same grid, so neither sounds duller
+        best(c.saturating_sub(3).max(lo), (c + 3).min(hi), 1, 1) as f64 + self.from.fract()
+    }
+}
+
+/// The sound at a position between two frames; silence outside it.
+fn lerp_at(pcm: &Pcm, p: f64, ch: usize) -> f32 {
+    let n = pcm.channels.max(1);
+    let i = p.max(0.0) as usize;
+    if (i + 2) * n > pcm.samples.len() {
+        return 0.0;
+    }
+    let t = (p - i as f64) as f32;
+    pcm.samples[i * n + ch] * (1.0 - t) + pcm.samples[(i + 1) * n + ch] * t
+}
+
 fn open_output(pcm: Pcm, pos: Arc<AtomicU64>, paused: Arc<AtomicBool>, done: Arc<AtomicBool>, speed: Arc<AtomicU32>) -> Result<cpal::Stream, String> {
     let device = cpal::default_host().default_output_device().ok_or("No speakers found.")?;
     let config = device.default_output_config().map_err(|e| format!("Can't play audio: {e}"))?;
@@ -487,31 +584,41 @@ fn open_output(pcm: Pcm, pos: Arc<AtomicU64>, paused: Arc<AtomicBool>, done: Arc
         let mute = std::env::var_os("WRS_MUTE").is_some();
         // eases toward the set volume over a few ms, so moving the slider doesn't click
         let mut gain = media_gain();
+        let mut last = f64::from_bits(pos.load(Ordering::Relaxed));
+        let mut stretch = Stretch::new(&pcm, last);
         let data = move |out: &mut [T], _: &_| {
             let target = if mute { 0.0 } else { media_gain() };
             let silent = paused.load(Ordering::Relaxed) || done.load(Ordering::Relaxed);
-            let step = pcm.rate as f64 / out_rate * f32::from_bits(speed.load(Ordering::Relaxed)) as f64;
-            let mut p = f64::from_bits(pos.load(Ordering::Relaxed));
+            let step = pcm.rate as f64 / out_rate;
+            let faster = f32::from_bits(speed.load(Ordering::Relaxed)) as f64;
+            let start = pos.load(Ordering::Relaxed);
+            let mut p = f64::from_bits(start);
+            if p != last {
+                stretch.jump(p);
+                last = p;
+            }
             for frame in out.chunks_mut(out_ch.max(1)) {
-                let i = p as usize;
-                if silent || i + 1 >= frames {
+                if silent || p as usize + 1 >= frames {
                     frame.iter_mut().for_each(|s| *s = T::from_sample(0.0));
                     continue;
                 }
-                let t = (p - i as f64) as f32;
                 for (c, s) in frame.iter_mut().enumerate() {
                     let sc = if src_ch == 1 { 0 } else { c.min(src_ch - 1) };
-                    let v = if src_ch > 1 && c >= src_ch { 0.0 } else { pcm.samples[i * src_ch + sc] * (1.0 - t) + pcm.samples[(i + 1) * src_ch + sc] * t };
+                    let v = if src_ch > 1 && c >= src_ch { 0.0 } else { stretch.sample(&pcm, sc) };
                     *s = T::from_sample(v * gain);
                 }
                 gain += (target - gain) * 0.002;
-                p += step;
+                p += step * faster;
+                stretch.advance(&pcm, step, p);
             }
             if !silent {
                 if p as usize + 1 >= frames {
                     done.store(true, Ordering::Relaxed);
                 }
-                pos.store(p.to_bits(), Ordering::Relaxed);
+                // a jump made meanwhile wins
+                if pos.compare_exchange(start, p.to_bits(), Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    last = p;
+                }
             }
         };
         let err = |e: cpal::Error| log::warn!("speakers: {e}");
@@ -565,6 +672,56 @@ mod tests {
         // it's the tone, not silence
         let rms = (back.samples.iter().map(|s| s * s).sum::<f32>() / back.samples.len() as f32).sqrt();
         assert!(rms > 0.2, "{rms}");
+    }
+
+    /// Everything `pcm` sounds like at a speed, through speakers running at `out_rate`.
+    fn played(pcm: &Pcm, speed: f64, out_rate: f64) -> Vec<f32> {
+        let frames = pcm.samples.len() / pcm.channels;
+        let (mut s, mut p, mut out) = (Stretch::new(pcm, 0.0), 0.0, Vec::new());
+        let step = pcm.rate as f64 / out_rate;
+        while p as usize + 1 < frames {
+            out.push(s.sample(pcm, 0));
+            p += step * speed;
+            s.advance(pcm, step, p);
+        }
+        out
+    }
+
+    #[test]
+    fn faster_is_not_higher() {
+        // a voice-like sound: 130 Hz with overtones
+        let wave = |i: usize| {
+            let t = i as f32 / RATE as f32 * std::f32::consts::TAU * 130.0;
+            (t.sin() + 0.5 * (2.0 * t).sin() + 0.3 * (3.0 * t).sin()) * 0.3
+        };
+        let pcm = Pcm { samples: Arc::new((0..RATE as usize * 2).map(wave).collect()), channels: 1, rate: RATE };
+        // how strong a pitch is in a sound
+        let level = |x: &[f32], hz: f32, rate: f32| {
+            let (mut a, mut b) = (0.0f32, 0.0f32);
+            for (i, v) in x.iter().enumerate() {
+                let t = i as f32 * hz * std::f32::consts::TAU / rate;
+                a += v * t.sin();
+                b += v * t.cos();
+            }
+            (a * a + b * b).sqrt() * 2.0 / x.len() as f32
+        };
+        for out_rate in [48_000.0, 44_100.0] {
+            for speed in [1.5, 2.0] {
+                let x = played(&pcm, speed, out_rate);
+                let seconds = x.len() as f64 / out_rate;
+                assert!((seconds - 2.0 / speed).abs() < 0.01, "{speed}x lasts {seconds}");
+                let x = &x[..x.len() - out_rate as usize / 20];
+                assert!(level(x, 130.0, out_rate as f32) > 0.27, "{speed}x lost its pitch: {}", level(x, 130.0, out_rate as f32));
+                let higher = 130.0 * speed as f32;
+                assert!(level(x, higher, out_rate as f32) < level(&pcm.samples, higher, RATE as f32) + 0.03, "{speed}x went up in pitch");
+                // no clicks: never a bigger jump between samples than the original has
+                let jump = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+                assert!(jump(x) < jump(&pcm.samples) * 1.3, "{speed}x clicks: {}", jump(x));
+            }
+        }
+        // normal speed is untouched
+        let x = played(&pcm, 1.0, 48_000.0);
+        assert!(x.iter().zip(pcm.samples.iter()).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 
     #[test]

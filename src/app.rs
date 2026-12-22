@@ -133,7 +133,8 @@ enum Action {
     Vote(String, String, usize),
     Archive(String, bool),
     /// Mute forever / unmute.
-    Mute(String, bool),
+    /// Mute until this time (-1 = always, 0 = unmute).
+    Mute(String, i64),
     /// A chat's own notification sound (see `Settings::chat_sounds`); None = the default.
     ChatSound(String, Option<String>),
     /// Pick a sound file for this chat.
@@ -182,6 +183,8 @@ pub struct App {
     hidden_view: bool,
     /// The open chat was scrolled to the bottom last frame.
     at_bottom: bool,
+    /// Scrolling the chat with the middle mouse button.
+    pan: Option<Pan>,
     /// (chat, content height) of the conversation last frame.
     last_content: (String, f32),
     /// The message at the top of the conversation view and its height in the content
@@ -457,6 +460,10 @@ struct Settings {
     /// notifications still come.
     #[serde(default)]
     background: bool,
+    /// All notifications are muted until then (picked in the tray menu): unix seconds,
+    /// -1 = until unmuted, 0 = not muted.
+    #[serde(default)]
+    quiet_until: i64,
     /// Per-chat notification sounds (chat id → sound): "windows", "none", "preset:<id>" or
     /// a file name in `sounds\`. Chats not listed use `sound`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -467,6 +474,25 @@ struct Settings {
     /// Emoji picked lately, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recent_emoji: Vec<String>,
+}
+
+/// Scrolling with the middle mouse button, as in a browser: click the wheel and move the
+/// mouse (any click ends it), or hold it and drag. Further from the start is faster.
+struct Pan {
+    chat: String,
+    from: egui::Pos2,
+    since: f64,
+    last: f64,
+    /// How far to scroll this frame (down is positive).
+    by: f32,
+    /// Over, but the click that ended it is still held: it mustn't reach the chat.
+    ending: bool,
+}
+
+/// Points per second at a distance from where the wheel was clicked.
+fn pan_speed(d: f32) -> f32 {
+    let far = (d.abs() - 10.0).max(0.0);
+    d.signum() * (4.0 * far + 0.045 * far * far)
 }
 
 fn full() -> f32 {
@@ -643,8 +669,14 @@ impl App {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c2.request_repaint());
         let store = if demo { crate::demo::store() } else { Store::load() };
         let conn = if demo { None } else { Some(Conn::start(tx.clone(), wake.clone())) };
-        if !demo {
+        let demo_toast = demo && std::env::args().any(|a| a == "--notify");
+        if !demo || demo_toast {
             crate::sys::register_notifications();
+        }
+        let c3 = ctx.clone();
+        let _ = crate::sys::TOAST_WAKE.set(Box::new(move || c3.request_repaint()));
+        if demo_toast {
+            crate::sys::notify("Dana Levi", "Are we still on for tonight?", "972501111111@s.whatsapp.net", false);
         }
         let ready = demo || !store.me.is_empty();
         let mut settings = Settings::load();
@@ -652,6 +684,7 @@ impl App {
             settings.theme = std::env::args().nth(i + 1).unwrap_or_default();
         }
         settings.apply(ctx);
+        crate::sys::set_quiet(settings.quiet_until);
         if demo {
             settings.background = std::env::args().any(|a| a == "--keep-running");
             settings.apply_background(ctx, false);
@@ -705,6 +738,7 @@ impl App {
             archived_view: false,
             hidden_view: false,
             at_bottom: true,
+            pan: None,
             last_content: (String::new(), 0.0),
             anchor: None,
             scroll_to: None,
@@ -892,6 +926,11 @@ impl App {
             actions.push(Action::PickChatSound(chat.to_string()));
             ui.close();
         }
+    }
+
+    /// All notifications are muted for now (tray menu).
+    fn quiet(&self) -> bool {
+        crate::sys::quiet_label().is_some()
     }
 
     fn notice(&mut self, s: impl Into<String>) {
@@ -1397,7 +1436,7 @@ impl App {
                         c.unread += 1;
                         let muted = c.muted(now());
                         let archived = c.archived || c.hidden;
-                        if !muted && !archived && !self.focused && self.settings.notifications {
+                        if !muted && !archived && !self.focused && self.settings.notifications && !self.quiet() {
                             let cname = self.store.chat_name(&self.store.chats[&chat]);
                             let body = if chat.ends_with("@g.us") {
                                 format!("{}: {}", self.store.person_name(&sender).trim_start_matches("~ "), preview)
@@ -1446,7 +1485,7 @@ impl App {
                 self.note_reaction(&chat, &target, &who, &emoji, live);
                 // someone reacted to your message: tell you, like a new message would
                 let c = &self.store.chats[&chat];
-                if live && mine && who != "me" && !emoji.is_empty() && !self.focused && self.settings.notifications && !c.muted(now()) && !c.archived && !c.hidden {
+                if live && mine && who != "me" && !emoji.is_empty() && !self.focused && self.settings.notifications && !self.quiet() && !c.muted(now()) && !c.archived && !c.hidden {
                     if let Some(body) = self.reaction_line(&chat) {
                         let cname = self.store.chat_name(c);
                         let key = self.chat_sound_key(&chat).to_string();
@@ -2196,13 +2235,13 @@ impl App {
                 }
                 self.notice(if on { "Chat archived" } else { "Chat unarchived" });
             }
-            Action::Mute(c, on) => {
+            Action::Mute(c, until) => {
                 if let Some(ch) = self.store.chats.get_mut(&c) {
-                    ch.muted_until = if on { -1 } else { 0 };
+                    ch.muted_until = until;
                     self.store.dirty = true;
                 }
                 if let Some(conn) = &self.conn {
-                    conn.chat_act(c, ChatAct::Mute(on));
+                    conn.chat_act(c, ChatAct::Mute(until));
                 }
             }
             Action::ChatSound(c, key) => {
@@ -2773,7 +2812,7 @@ impl App {
                     "Open WhatsApp on your phone",
                     "On Android tap Menu ⋮ , on iPhone tap Settings ⚙",
                     "Tap Linked devices, then Link a device",
-                    "Point your phone at this screen to scan the QR code",
+                    "Point WhatsApp's scanner at this code (not the camera app)",
                 ];
                 for (i, s) in steps.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -2965,9 +3004,14 @@ impl App {
             if check(ui, &mut self.settings.notifications, "Notifications").changed() {
                 changed = true;
             }
+            if let Some(q) = crate::sys::quiet_label() {
+                if ui.button(format!("Unmute notifications ({q})")).clicked() {
+                    crate::sys::set_quiet(0);
+                }
+            }
             {
                 let r = check(ui, &mut self.settings.background, "Background notifications")
-                    .on_hover_text("Keeps WhatsApp-rs running in the tray after you close the window, and starts it with Windows, so notifications still come.\nRight-click the tray icon to quit.");
+                    .on_hover_text("Keeps WhatsApp-rs running in the tray after you close the window, and starts it with Windows, so notifications still come.\nRight-click the tray icon to mute them for a while, or to quit.");
                 if r.changed() {
                     self.settings.apply_background(ui.ctx(), !self.demo);
                     changed = true;
@@ -3470,7 +3514,7 @@ impl App {
                 actions.push(Action::MarkUnread(id_s.clone()));
             }
             if ui.button(if muted { "Unmute notifications" } else { "Mute notifications" }).clicked() {
-                actions.push(Action::Mute(id_s.clone(), !muted));
+                actions.push(Action::Mute(id_s.clone(), if muted { 0 } else { -1 }));
             }
             sound_submenu(ui, "Notification sound", |ui| me.chat_sound_menu(ui, &id_s, actions));
             if ui.button(if archived { "Unarchive chat" } else { "Archive chat" }).clicked() {
@@ -4018,7 +4062,7 @@ impl App {
                 self.side = Side::Starred;
             }
             if info_row(ui, pal, icon::MUTE, if muted { "Unmute notifications" } else { "Mute notifications" }, pal.text).clicked() {
-                actions.push(Action::Mute(chat_s.clone(), !muted));
+                actions.push(Action::Mute(chat_s.clone(), if muted { 0 } else { -1 }));
             }
             let sound = match self.settings.chat_sounds.get(chat) {
                 Some(k) => self.sound_label(k),
@@ -4286,9 +4330,80 @@ impl App {
         }
     }
 
+    /// Moves the middle-button scrolling along, or ends it.
+    fn pan_ui(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.pan.as_mut() else { return };
+        let pal = self.pal;
+        use egui::PointerButton::{Middle, Primary, Secondary};
+        let (pos, t, pressed, released, down, esc) = ctx.input_mut(|i| {
+            let m = &i.pointer;
+            let pressed = [Primary, Secondary, Middle].iter().any(|b| m.button_pressed(*b));
+            let state = (m.latest_pos(), i.time, pressed, m.button_released(Middle), m.any_down());
+            let esc = i.consume_key(egui::Modifiers::NONE, Key::Escape);
+            (state.0, state.1, state.2, state.3, state.4, esc)
+        });
+        let d = pos.map_or(egui::Vec2::ZERO, |q| q - p.from);
+        // let go after dragging; a quick click instead keeps going until the next click
+        let dragged = released && (d.length() > 10.0 || t - p.since > 0.3);
+        let gone = self.open.as_deref() != Some(&p.chat) || !self.focused || self.dialog.is_some() || self.viewer.is_some() || self.attach.is_some();
+        if esc || gone || (p.ending && !down) {
+            self.pan = None;
+            return;
+        }
+        if dragged {
+            self.pan = None;
+            return;
+        }
+        p.ending |= pressed;
+        p.by = if p.ending { 0.0 } else { pan_speed(d.y) * (t - p.last).clamp(0.0, 0.05) as f32 };
+        p.last = t;
+        if p.by != 0.0 {
+            ctx.request_repaint();
+        }
+        let (from, ending) = (p.from, p.ending);
+        // covers the window, so the click that ends it doesn't also press something
+        egui::Area::new(Id::new("pan")).order(egui::Order::Foreground).fixed_pos(egui::Pos2::ZERO).constrain(false).show(ctx, |ui| {
+            let resp = ui.allocate_rect(ctx.content_rect(), Sense::click_and_drag());
+            if ending {
+                return;
+            }
+            resp.on_hover_cursor(egui::CursorIcon::AllScroll);
+            let face = if pal.dark { theme::hex(0x2a3942) } else { Color32::WHITE };
+            let q = ui.painter();
+            q.circle_filled(from + vec2(0.0, 1.5), 18.0, Color32::from_black_alpha(50));
+            q.circle_filled(from, 18.0, face);
+            let lit = |on: bool| if on { pal.accent } else { pal.dim };
+            q.text(from - vec2(0.0, 9.0), Align2::CENTER_CENTER, icon::UP, font(10.0), lit(d.y < -10.0));
+            q.text(from + vec2(0.0, 9.0), Align2::CENTER_CENTER, icon::DOWN, font(10.0), lit(d.y > 10.0));
+            q.circle_filled(from, 2.0, pal.dim);
+        });
+    }
+
     fn messages(&mut self, ui: &mut Ui, id: &str, is_group: bool, actions: &mut Vec<Action>) {
         let pal = self.pal;
         let total = self.store.chats[id].messages.len();
+        // the wheel was clicked on the chat: scroll by moving the mouse
+        if self.pan.is_none() {
+            let area = ui.available_rect_before_wrap();
+            let at = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle).then(|| i.pointer.interact_pos()).flatten());
+            if let Some(from) = at.filter(|q| area.contains(*q) && ui.ctx().layer_id_at(*q) == Some(ui.layer_id())) {
+                let t = ui.input(|i| i.time);
+                self.pan = Some(Pan { chat: id.to_string(), from, since: t, last: t, by: 0.0, ending: false });
+                ui.ctx().stop_dragging();
+                ui.ctx().request_repaint();
+            }
+        }
+        let pan = self.pan.as_mut().map_or(0.0, |p| std::mem::take(&mut p.by));
+        let panning = pan != 0.0 && self.scroll_to.is_none() && self.last_content.0 == id && self.scrolled.0 == id;
+        if panning {
+            let to = (self.scrolled.1 + pan).clamp(0.0, (self.last_content.1 - self.last_view_h).max(0.0));
+            self.scroll_to = Some(to);
+            self.stick_bottom = false;
+            // at the top, older messages join in, like with the button there
+            if pan < 0.0 && to < 1.0 && total > self.shown {
+                self.shown += 200;
+            }
+        }
         let start = total.saturating_sub(self.shown);
         let width = ui.available_width();
         let maxw = ((width - 120.0) * 0.72).clamp(220.0, 640.0);
@@ -4474,7 +4589,7 @@ impl App {
         if self.scrolled.0 != id {
             self.scrolled = (id.to_string(), shown_at, None);
         } else if (self.scrolled.1 - shown_at).abs() > 0.5 {
-            let moved = fix.is_none() && pending.is_none() && !stick && !at_bottom;
+            let moved = fix.is_none() && (pending.is_none() || panning) && !stick && !at_bottom;
             self.scrolled.1 = shown_at;
             if moved {
                 self.scrolled.2 = Some(Instant::now());
@@ -7281,6 +7396,21 @@ impl crate::backend::App for App {
                 break;
             }
         }
+        // muted or unmuted in the tray menu
+        let quiet = crate::sys::QUIET_UNTIL.load(std::sync::atomic::Ordering::SeqCst);
+        if quiet != self.settings.quiet_until {
+            self.settings.quiet_until = quiet;
+            self.settings.save();
+        }
+        // "Mute" picked in a notification
+        let mutes = std::mem::take(&mut *crate::sys::TOAST_MUTES.lock().unwrap());
+        for (c, time) in mutes {
+            let Some((_, label, secs)) = crate::sys::MUTE_TIMES.into_iter().find(|t| t.0 == time) else { continue };
+            let Some(ch) = self.store.chats.get(&c) else { continue };
+            let name = self.store.chat_name(ch);
+            self.run(ctx, Action::Mute(c, if secs < 0 { -1 } else { now() + secs }));
+            self.notice(if secs < 0 { format!("{name} is muted") } else { format!("{name} is muted for {label}") });
+        }
         if let Some((t, n)) = self.demo_live {
             if t.elapsed() > Duration::from_millis(700) {
                 self.demo_live = Some((Instant::now(), n + 1));
@@ -7452,6 +7582,7 @@ impl crate::backend::App for App {
             }
             Phase::Ready => {}
         }
+        self.pan_ui(&ctx);
         self.shortcuts(&ctx, &mut actions);
         let full = ui.max_rect();
         let side_w = (full.width() * 0.32).clamp(300.0, 460.0);
@@ -7509,6 +7640,13 @@ impl crate::backend::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panning_is_faster_further_out() {
+        assert_eq!(pan_speed(8.0), 0.0);
+        assert!(pan_speed(60.0) > 100.0 && pan_speed(400.0) > 4.0 * pan_speed(150.0));
+        assert_eq!(pan_speed(-120.0), -pan_speed(120.0));
+    }
 
     #[test]
     fn emoji_only() {

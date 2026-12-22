@@ -1,6 +1,7 @@
 //! Small Windows bits: file picker, notifications ("toasts"), single instance.
 
 use windows::Data::Xml::Dom::XmlDocument;
+use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 use windows::core::HSTRING;
 use windows_sys::Win32::Foundation::GetLastError;
@@ -150,28 +151,76 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// Shows a message notification. `tag` groups notifications per chat (a newer one replaces
-/// the older one from the same chat).
-pub fn notify(title: &str, body: &str, tag: &str, sound: bool) {
+/// The choices in a notification's "Mute for" list: id, label, seconds (-1 = always).
+pub const MUTE_TIMES: [(&str, &str, i64); 5] =
+    [("15m", "15 minutes", 15 * 60), ("1h", "1 hour", 3600), ("8h", "8 hours", 8 * 3600), ("1w", "1 week", 7 * 86400), ("always", "Always", -1)];
+
+/// Mutes picked in notifications: the chat and an id from `MUTE_TIMES`. The UI thread takes
+/// them, woken by `TOAST_WAKE`.
+pub static TOAST_MUTES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+pub static TOAST_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// The newest notification of each chat. Windows only reports button clicks while these live.
+static TOASTS: std::sync::Mutex<std::collections::BTreeMap<String, ToastNotification>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// What a click on a notification's Mute button picked, if that's what was clicked.
+fn picked_mute(args: windows::core::Ref<windows::core::IInspectable>) -> Option<String> {
+    use windows::Foundation::IPropertyValue;
+    use windows::UI::Notifications::ToastActivatedEventArgs;
+    use windows::core::Interface;
+    let a = args.as_ref()?.cast::<ToastActivatedEventArgs>().ok()?;
+    if a.Arguments().ok()? != "mute" {
+        return None;
+    }
+    let v = a.UserInput().ok()?.Lookup(&HSTRING::from("time")).ok()?;
+    Some(v.cast::<IPropertyValue>().ok()?.GetString().ok()?.to_string())
+}
+
+fn toast_xml(title: &str, body: &str, sound: bool) -> String {
     let mut x = String::new();
     x += r#"<toast activationType="protocol" launch="whatsapprs:open">"#;
     x += r#"<visual><binding template="ToastGeneric">"#;
     x += &format!("<text>{}</text>", esc(title));
     x += &format!("<text>{}</text>", esc(body));
     x += "</binding></visual>";
+    x += r#"<actions><input id="time" type="selection" title="Mute this chat for" defaultInput="1h">"#;
+    for (id, label, _) in MUTE_TIMES {
+        x += &format!(r#"<selection id="{id}" content="{label}"/>"#);
+    }
+    x += r#"</input><action content="Mute" arguments="mute" activationType="foreground"/></actions>"#;
     if !sound {
         x += r#"<audio silent="true"/>"#;
     }
-    x += "</toast>";
+    x + "</toast>"
+}
+
+/// Shows a message notification, with a list to mute the chat for a while. There is one per
+/// chat: a newer one replaces the older one.
+pub fn notify(title: &str, body: &str, chat: &str, sound: bool) {
+    let x = toast_xml(title, body, sound);
     let r: windows::core::Result<()> = (|| {
         let doc = XmlDocument::new()?;
         doc.LoadXml(&HSTRING::from(x))?;
         let toast = ToastNotification::CreateToastNotification(&doc)?;
-        let tag: String = tag.chars().filter(|c| c.is_ascii_alphanumeric()).take(60).collect();
+        let jid = chat.to_string();
+        toast.Activated(&TypedEventHandler::new(move |_, args| {
+            if let Some(time) = picked_mute(args) {
+                TOAST_MUTES.lock().unwrap().push((jid.clone(), time));
+                if let Some(wake) = TOAST_WAKE.get() {
+                    wake();
+                }
+            }
+            Ok(())
+        }))?;
+        let tag: String = chat.chars().filter(|c| c.is_ascii_alphanumeric()).take(60).collect();
         toast.SetTag(&HSTRING::from(tag))?;
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&toast)
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&toast)?;
+        TOASTS.lock().unwrap().insert(chat.to_string(), toast);
+        Ok(())
     })();
-    let _ = r;
+    if let Err(e) = r {
+        log::warn!("notification: {e}");
+    }
 }
 
 /// The open window; its title may start with an unread count, "(3) WhatsApp-rs".
@@ -291,9 +340,83 @@ static TRAY_WAKE: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>
 const WM_TRAY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 const CMD_OPEN: usize = 1;
 const CMD_QUIT: usize = 2;
+const CMD_UNMUTE: usize = 3;
+/// The first of `QUIET_TIMES`; the rest follow.
+const CMD_QUIET: usize = 10;
+
+/// The tray menu's ways to mute all notifications: label and seconds (-1 = until unmuted).
+const QUIET_TIMES: [(&str, i64); 5] =
+    [("Mute for 30 minutes", 30 * 60), ("Mute for 1 hour", 3600), ("Mute for 3 hours", 3 * 3600), ("Mute for 8 hours", 8 * 3600), ("Mute until I unmute", -1)];
+
+/// All notifications are muted until then (unix seconds; -1 = until unmuted, 0 = not muted).
+/// Set by the tray menu and by `set_quiet`; the UI thread keeps it in the settings.
+pub static QUIET_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Tells the tray icon's window that `QUIET_UNTIL` changed.
+const WM_QUIET: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 2;
+
+/// Mutes all notifications until then, or unmutes them (0).
+pub fn set_quiet(until: i64) {
+    use std::sync::atomic::Ordering;
+    QUIET_UNTIL.store(until, Ordering::SeqCst);
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst);
+    if hwnd > 1 {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, WM_QUIET, 0, 0);
+        }
+    }
+}
+
+/// "muted" or "muted until 14:30" while all notifications are muted.
+pub fn quiet_label() -> Option<String> {
+    quiet_text(QUIET_UNTIL.load(std::sync::atomic::Ordering::SeqCst), chrono::Local::now())
+}
+
+fn quiet_text(until: i64, now: chrono::DateTime<chrono::Local>) -> Option<String> {
+    use chrono::TimeZone;
+    if until == -1 {
+        return Some("muted".into());
+    }
+    if until <= now.timestamp() {
+        return None;
+    }
+    let t = chrono::Local.timestamp_opt(until, 0).single()?;
+    Some(format!("muted until {}", t.format("%H:%M")))
+}
+
+/// The tray icon's tooltip says whether notifications are muted, also once the time is up.
+unsafe fn tray_tip(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::Shell::{NIF_TIP, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+    unsafe {
+        let mut d: NOTIFYICONDATAW = std::mem::zeroed();
+        d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = hwnd;
+        d.uID = 1;
+        d.uFlags = NIF_TIP;
+        fill_tip(&mut d);
+        Shell_NotifyIconW(NIM_MODIFY, &d);
+        KillTimer(hwnd, 1);
+        let left = QUIET_UNTIL.load(std::sync::atomic::Ordering::SeqCst) - chrono::Local::now().timestamp();
+        if left > 0 {
+            // at most an hour at a time: the PC may sleep in between
+            SetTimer(hwnd, 1, (left.min(3600) as u32 + 1) * 1000, None);
+        }
+    }
+}
+
+fn fill_tip(d: &mut windows_sys::Win32::UI::Shell::NOTIFYICONDATAW) {
+    let tip = match quiet_label() {
+        Some(q) => format!("{TITLE} ({q})"),
+        None => TITLE.to_string(),
+    };
+    for (i, c) in tip.encode_utf16().take(d.szTip.len() - 1).enumerate() {
+        d.szTip[i] = c;
+    }
+}
 
 /// Shows or removes the notification-area icon. Clicking it opens the window; right-click
-/// offers Open and Quit. It runs its own little window and message loop on a thread.
+/// offers Open, muting all notifications for a while, and Quit. It runs its own little window and message loop on a thread.
 pub fn tray(on: bool, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
@@ -340,9 +463,7 @@ fn tray_icon_data(hwnd: windows_sys::Win32::Foundation::HWND) -> windows_sys::Wi
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     d.uCallbackMessage = WM_TRAY;
     d.hIcon = icon;
-    for (i, c) in TITLE.encode_utf16().take(d.szTip.len() - 1).enumerate() {
-        d.szTip[i] = c;
-    }
+    fill_tip(&mut d);
     d
 }
 
@@ -373,6 +494,13 @@ unsafe extern "system" fn tray_proc(hwnd: windows_sys::Win32::Foundation::HWND, 
                         let quit = wide("Quit");
                         AppendMenuW(menu, MF_STRING, CMD_OPEN, open.as_ptr());
                         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                        if let Some(q) = quiet_label() {
+                            AppendMenuW(menu, MF_STRING, CMD_UNMUTE, wide(&format!("Unmute notifications ({q})")).as_ptr());
+                        }
+                        for (i, (label, _)) in QUIET_TIMES.iter().enumerate() {
+                            AppendMenuW(menu, MF_STRING, CMD_QUIET + i, wide(label).as_ptr());
+                        }
+                        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                         AppendMenuW(menu, MF_STRING, CMD_QUIT, quit.as_ptr());
                         SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
                         let mut pt = POINT { x: 0, y: 0 };
@@ -384,12 +512,21 @@ unsafe extern "system" fn tray_proc(hwnd: windows_sys::Win32::Foundation::HWND, 
                         match cmd as usize {
                             CMD_OPEN => TRAY_SHOW.store(true, Ordering::SeqCst),
                             CMD_QUIT => TRAY_QUIT.store(true, Ordering::SeqCst),
+                            CMD_UNMUTE => set_quiet(0),
+                            c if c >= CMD_QUIET && c - CMD_QUIET < QUIET_TIMES.len() => {
+                                let secs = QUIET_TIMES[c - CMD_QUIET].1;
+                                set_quiet(if secs < 0 { -1 } else { chrono::Local::now().timestamp() + secs });
+                            }
                             _ => {}
                         }
                         tray_wake();
                     }
                     _ => {}
                 }
+                0
+            }
+            WM_QUIET | WM_TIMER => {
+                tray_tip(hwnd);
                 0
             }
             WM_CLOSE => {
@@ -432,10 +569,33 @@ fn tray_thread() {
         TRAY_HWND.store(hwnd as usize, Ordering::SeqCst);
         let d = tray_icon_data(hwnd);
         Shell_NotifyIconW(NIM_ADD, &d);
+        tray_tip(hwnd);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_time_shows_until_it_is_over() {
+        use chrono::TimeZone;
+        let now = chrono::Local.with_ymd_and_hms(2026, 1, 5, 23, 45, 0).unwrap();
+        assert_eq!(quiet_text(0, now), None);
+        assert_eq!(quiet_text(now.timestamp(), now), None);
+        assert_eq!(quiet_text(now.timestamp() + 1800, now).as_deref(), Some("muted until 00:15"));
+        assert_eq!(quiet_text(-1, now).as_deref(), Some("muted"));
+    }
+
+    #[test]
+    fn toast_is_valid_xml() {
+        let doc = XmlDocument::new().unwrap();
+        doc.LoadXml(&HSTRING::from(toast_xml("A & B <x>", "it's \"fine\"", false))).unwrap();
+        assert_eq!(doc.GetElementsByTagName(&HSTRING::from("selection")).unwrap().Length().unwrap(), 5);
     }
 }

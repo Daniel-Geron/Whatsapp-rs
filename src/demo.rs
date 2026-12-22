@@ -27,6 +27,8 @@ pub fn store() -> Store {
     let now = chrono::Utc::now().timestamp();
     let day = 86400;
     let mut s = Store { me: "972500000000@s.whatsapp.net".into(), my_name: "Me".into(), ..Default::default() };
+    // `--english`: leaves out the Hebrew chat, contact and messages (for the README screenshots)
+    let english = std::env::args().any(|a| a == "--english");
     let people = [
         ("972501111111@s.whatsapp.net", "Dana Levi"),
         ("972502222222@s.whatsapp.net", "Yossi"),
@@ -37,6 +39,9 @@ pub fn store() -> Store {
         ("972506666666@s.whatsapp.net", "נועה כהן"),
     ];
     for (j, n) in people {
+        if english && n.chars().any(|c| ('\u{590}'..='\u{5ff}').contains(&c)) {
+            continue;
+        }
         s.contacts.insert(j.into(), Contact { name: n.into(), push_name: if n.is_empty() { "Ronen".into() } else { String::new() } });
     }
     let mut id = 0;
@@ -182,8 +187,10 @@ pub fn store() -> Store {
 
     let mom = "972503333333@s.whatsapp.net";
     let mut c = Chat { id: mom.into(), ..Default::default() };
-    c.upsert(mk(false, mom, 9 * day + 300, "שלום מתוק, איך היה היום?"));
-    c.upsert(mk(true, "", 9 * day + 200, "היה טוב, סיימתי את ה-README של whatsapp-rs סוף סוף"));
+    if !english {
+        c.upsert(mk(false, mom, 9 * day + 300, "שלום מתוק, איך היה היום?"));
+        c.upsert(mk(true, "", 9 * day + 200, "היה טוב, סיימתי את ה-README של whatsapp-rs סוף סוף"));
+    }
     c.upsert(mk(false, mom, 9 * day, "Call me when you can ❤️"));
     let mut m = mk(true, "", 9 * day - 100, "Will do, Mom");
     m.status = Status::Read;
@@ -239,7 +246,9 @@ pub fn store() -> Store {
     let hebrew = "972506666666@s.whatsapp.net";
     let mut c = Chat { id: hebrew.into(), ..Default::default() };
     c.upsert(mk(false, hebrew, 12 * day, "נתראה ביום חמישי בצה\"ל, או hello brave world"));
-    s.chats.insert(hebrew.into(), c);
+    if !english {
+        s.chats.insert(hebrew.into(), c);
+    }
 
     for (i, h) in ["demo-1", "demo-2", "demo-4", "demo-5"].iter().enumerate() {
         s.stickers.push(crate::store::FavSticker { hash: h.to_string(), proto: vec![], ts: now - i as i64 });

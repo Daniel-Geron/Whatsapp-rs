@@ -23,7 +23,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/readme/hero.jpg" alt="WhatsApp-rs in light and dark mode: a chat with a photo and a voice message playing, and a group chat with a poll next to the group info panel" width="100%">
+  <img src="docs/readme/hero.jpg" alt="WhatsApp-rs in light and dark mode: a chat with a photo, a sticker and a voice message, a group chat with a poll next to the group info panel, and a location message with a map" width="100%">
 </p>
 
 > [!WARNING]
@@ -43,7 +43,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 **Chatting**
 - **Conversations:** bubbles with the time and ✓ / ✓✓ / blue ✓✓ ticks, sender names in group colors, date separators, quoted replies (click one to jump to the original), reactions, *Edited* labels, deleted messages, forwarded messages, large emoji-only messages, color emoji (also inside Hebrew/Arabic text), clickable links with preview cards (title, description and picture), and a preview of a link you're typing that goes out with the message, like on the phone.
 - **Send:** text (Enter sends, Shift+Enter adds a line), emoji picker, **reply** (double-click a message or right-click → Reply), **react**, **edit** (your messages, 15 minutes), **delete for everyone**, and **photos and files**: the **+** button, **Ctrl+V** (a copied image or screenshot, or files copied in Explorer) or **drag and drop** onto the window. A preview opens first, where you can add a caption; Enter sends. Photos go as photos, MP4 videos as videos that play in WhatsApp (with a preview frame, length and size), anything else as a document.
-- **Voice messages:** play them in the chat with a waveform you can click to jump, and 1× / 1.5× / 2× speed. With the message box empty, the send button becomes a microphone: click it to **record** one, then send (Enter) or throw it away (Esc).
+- **Voice messages:** play them in the chat with a waveform you can click to jump, and 1× / 1.5× / 2× speed (faster, but not higher-pitched). With the message box empty, the send button becomes a microphone: click it to **record** one, then send (Enter) or throw it away (Esc).
 - **Polls:** see the options, live vote counts and who voted (hover an option), and click to vote. **+** → *Poll* creates one, with one or several answers allowed.
 - **Stickers:** stickers in chats show as real images (downloaded once and kept in a local cache). The picker next to the emoji button has a **Stickers** tab with your **favorite stickers from the phone**, the ones you sent recently and the ones you got in chats; click one to send it. Right-click a sticker to add it to or remove it from favorites (favorites added here stay on this computer). Animated stickers play when they come into view (for a few seconds, at least once through) and again when you hover them; in the picker they play while hovered.
 - **Star and forward:** right-click a message → *Star* (⋯ → *Starred messages* lists them) or *Forward*. The forward window shows what you're sending, searches chats and contacts, works from the keyboard, and can send a note along.
@@ -53,6 +53,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **Right-to-left text:** Hebrew and Arabic are right-aligned, and mixed Hebrew/English lines are in the right order.
 - **Media, inside the app:** photos and videos show sharp in the chat (downloaded in the background, like on the phone; videos over 16 MB wait for a click), and a copy sent in HD replaces the first, smaller one. Click to open photos, stickers, **videos** (with play/pause, a seek bar, Space and ←/→), **GIFs** (on a loop), **PDFs** and text files in a full-window viewer (the mouse wheel zooms photos); music sent as a file plays in the chat like a voice message. Other files open in their own app. Nothing goes to *Downloads* unless you ask (the viewer's download button, or right-click → *Save to Downloads*). Received programs (`.exe`, scripts, shortcuts…) are never run from a click: they're saved and shown in their folder.
 - **Keyboard:** Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / PageUp) go to the next or previous chat, Ctrl+F searches in the open chat and Ctrl+Shift+F everywhere, and ↑ in an empty message box edits your last message.
+- **Fast scrolling:** click the mouse wheel in a chat and move the mouse up or down (the further, the faster; click again to stop), or hold the wheel and drag.
 - **Selectable text:** drag across a message (Hebrew too), double-click a word (and drag on to add words) or triple-click a paragraph, Shift+click to extend, then Ctrl+C or right-click → *Copy*.
 
 **Your chats**
@@ -70,8 +71,8 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **History sync:** your recent chats and messages come from the phone when you link.
 - **Read receipts** are sent when you open a chat, which opens at an *N unread messages* line when you have a lot to catch up on; read state, pins, mutes and archive status stay in sync with your phone.
 - **Profile pictures** in full quality, fetched as chats scroll into view and cached for two days.
-- **Windows notifications** for new messages, and reactions to yours, while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of 14 built-in ones or your own `.wav` / `.mp3`. Each chat can also have **its own sound**: right-click it → *Notification sound*, or use the chat's info panel.
-- **Background notifications** (optional, ⋯ menu): closing the window keeps the app in the system tray so notifications keep coming, and it starts in the tray when you sign in to Windows. Click the tray icon to reopen it; right-click → *Quit*.
+- **Windows notifications** for new messages, and reactions to yours, while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. You can **mute that chat right from the notification** for 15 minutes, 1 hour, 8 hours, a week or always. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of 14 built-in ones or your own `.wav` / `.mp3`. Each chat can also have **its own sound**: right-click it → *Notification sound*, or use the chat's info panel.
+- **Background notifications** (optional, ⋯ menu): closing the window keeps the app in the system tray so notifications keep coming, and it starts in the tray when you sign in to Windows. Click the tray icon to reopen it; right-click it to **mute all notifications** for 30 minutes, 1, 3 or 8 hours or until you unmute them, or to quit.
 - **Media volume:** a slider in the ⋯ menu for voice messages, audio and videos, separate from notification sounds.
 - **Online only while you're here:** contacts see you online while the window is in front, and offline 30 seconds after you switch away, so your phone keeps notifying you as usual.
 - **Old media cleans itself up:** videos and files you opened in the app are kept for 30 days after you last opened them (2 GB at most). Your *Downloads* folder is never touched.
@@ -84,7 +85,7 @@ Not yet: voice/video calls, status updates, channels, and linking by phone numbe
 ## Screenshots
 
 <p align="center">
-  <img src="docs/readme/features.jpg" alt="Voice messages with a waveform and speed, a poll with vote counts, the group info panel, the new chat panel, the sticker picker and the Create poll dialog" width="100%">
+  <img src="docs/readme/features.jpg" alt="Voice messages with a waveform, a poll with vote counts, the group info panel, the forward window, a location, a message with buttons and a group invitation, the sticker picker, the Create poll dialog, the new chat panel and the start screen with keyboard shortcuts" width="100%">
 </p>
 
 <p align="center">
@@ -95,7 +96,7 @@ Not yet: voice/video calls, status updates, channels, and linking by phone numbe
 
 ## Download
 
-Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/11, x64). Nothing to install: run it and scan the QR code with your phone (WhatsApp → Linked devices → Link a device).
+Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/11, x64). Nothing to install: run it and scan the QR code from inside WhatsApp on your phone (⋮ or Settings → Linked devices → Link a device). The phone's camera app can't read it.
 
 ## Building
 
@@ -107,7 +108,7 @@ Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/
 
 `build.ps1` needs Rust and the MSVC C++ build tools. `rust-toolchain.toml` pins the MSVC toolchain, because the protocol library's crypto doesn't build with the GNU one. It also downloads two libraries (checksum-checked) into `vendor\` and changes them a little: the protocol library ([whatsapp-rust](https://crates.io/crates/whatsapp-rust) 0.8.0) gets [one small function](patches/whatsapp-rust-pdo.rs), for asking the phone to re-upload favorite stickers whose links have expired, and the GUI library ([egui](https://crates.io/crates/egui) 0.38.0) gets [text boxes](patches/egui-text.rs) where the mouse works in Hebrew and a double-click selects one word.
 
-Other flags: `--open <name>` opens a chat at startup, and `--theme light|dark|system` overrides the theme for one run. `--demo --live` sends made-up messages every 0.7 s, for testing; add `--history` to also get older messages arriving above, and `--jump <text>` to jump to a message after a few seconds.
+Other flags: `--open <name>` opens a chat at startup, and `--theme light|dark|system` overrides the theme for one run. `--demo --notify` shows one made-up notification, and `--demo --live` sends made-up messages every 0.7 s, for testing; add `--history` to also get older messages arriving above, and `--jump <text>` to jump to a message after a few seconds. `--english` leaves the Hebrew demo chat out (the README screenshots use it).
 
 ## Your data
 
