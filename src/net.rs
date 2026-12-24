@@ -10,7 +10,7 @@ use whatsapp_rust::download::{DownloadLimits, Downloadable, MediaType};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore_binary::JidExt;
 use whatsapp_rust::types::events::Event;
-use whatsapp_rust::types::presence::{ChatActivity, ReceiptType};
+use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
 
 /// What the UI learns from the network.
@@ -24,9 +24,14 @@ pub enum Net {
     Me { pn: String, lid: String, name: String },
     /// New or changed messages (chat id as received, may be a LID).
     Items { items: Vec<(String, Item)>, live: bool },
+    /// Messages that came while this computer was offline (asleep, closed, no network),
+    /// delivered all at once when it connects again.
+    Missed(Vec<(String, Item)>),
     History(Box<History>),
     Receipt { chat: String, ids: Vec<String>, status: Status },
     Typing { chat: String, who: String, on: bool },
+    /// Someone came online or went offline (with when, if they share their last seen).
+    Presence { who: String, online: bool, last_seen: Option<i64> },
     Contact { jid: String, name: String },
     PushName { jid: String, name: String },
     /// A sticker finished downloading into the sticker cache (or failed).
@@ -1331,7 +1336,7 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
                 }
             }
             if !items.is_empty() {
-                emit(Net::Items { items, live });
+                emit(if live { Net::Items { items, live } } else { Net::Missed(items) });
             }
         }
         // a message this device can't read: view-once ones are only for the phone, others may
@@ -1383,6 +1388,10 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
         Event::ChatPresence(p) => {
             let on = !matches!(p.state, ChatActivity::Idle);
             emit(Net::Typing { chat: jid_str(&p.source.chat), who: jid_str(&p.source.sender), on });
+        }
+        Event::Presence(p) => {
+            let online = matches!(p.status, PresenceStatus::Available);
+            emit(Net::Presence { who: jid_str(&p.from), online, last_seen: p.last_seen.map(|t| t.as_secs()) });
         }
         Event::ContactUpdate(c) => {
             let jid = jid_str(&c.jid);

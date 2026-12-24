@@ -158,13 +158,15 @@ pub const MUTE_TIMES: [(&str, &str, i64); 5] =
 /// Mutes picked in notifications: the chat and an id from `MUTE_TIMES`. The UI thread takes
 /// them, woken by `TOAST_WAKE`.
 pub static TOAST_MUTES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// Chats whose notification's "Mark as read" button was clicked (taken the same way).
+pub static TOAST_READS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 pub static TOAST_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
 /// The newest notification of each chat. Windows only reports button clicks while these live.
 static TOASTS: std::sync::Mutex<std::collections::BTreeMap<String, ToastNotification>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// What a click on a notification's Mute button picked, if that's what was clicked.
-fn picked_mute(args: windows::core::Ref<windows::core::IInspectable>) -> Option<String> {
+fn picked_mute(args: &windows::core::Ref<windows::core::IInspectable>) -> Option<String> {
     use windows::Foundation::IPropertyValue;
     use windows::UI::Notifications::ToastActivatedEventArgs;
     use windows::core::Interface;
@@ -174,6 +176,13 @@ fn picked_mute(args: windows::core::Ref<windows::core::IInspectable>) -> Option<
     }
     let v = a.UserInput().ok()?.Lookup(&HSTRING::from("time")).ok()?;
     Some(v.cast::<IPropertyValue>().ok()?.GetString().ok()?.to_string())
+}
+
+/// Whether this notification button (by its `arguments`) was the one clicked.
+fn clicked(args: &windows::core::Ref<windows::core::IInspectable>, what: &str) -> bool {
+    use windows::UI::Notifications::ToastActivatedEventArgs;
+    use windows::core::Interface;
+    args.as_ref().and_then(|a| a.cast::<ToastActivatedEventArgs>().ok()).and_then(|a| a.Arguments().ok()).is_some_and(|a| a == what)
 }
 
 fn toast_xml(title: &str, body: &str, sound: bool) -> String {
@@ -187,15 +196,16 @@ fn toast_xml(title: &str, body: &str, sound: bool) -> String {
     for (id, label, _) in MUTE_TIMES {
         x += &format!(r#"<selection id="{id}" content="{label}"/>"#);
     }
-    x += r#"</input><action content="Mute" arguments="mute" activationType="foreground"/></actions>"#;
+    x += r#"</input><action content="Mute" arguments="mute" activationType="foreground"/>"#;
+    x += r#"<action content="Mark as read" arguments="read" activationType="foreground"/></actions>"#;
     if !sound {
         x += r#"<audio silent="true"/>"#;
     }
     x + "</toast>"
 }
 
-/// Shows a message notification, with a list to mute the chat for a while. There is one per
-/// chat: a newer one replaces the older one.
+/// Shows a message notification, with a list to mute the chat for a while and a button to
+/// mark it read. There is one per chat: a newer one replaces the older one.
 pub fn notify(title: &str, body: &str, chat: &str, sound: bool) {
     let x = toast_xml(title, body, sound);
     let r: windows::core::Result<()> = (|| {
@@ -204,11 +214,17 @@ pub fn notify(title: &str, body: &str, chat: &str, sound: bool) {
         let toast = ToastNotification::CreateToastNotification(&doc)?;
         let jid = chat.to_string();
         toast.Activated(&TypedEventHandler::new(move |_, args| {
-            if let Some(time) = picked_mute(args) {
+            let picked = if let Some(time) = picked_mute(&args) {
                 TOAST_MUTES.lock().unwrap().push((jid.clone(), time));
-                if let Some(wake) = TOAST_WAKE.get() {
-                    wake();
-                }
+                true
+            } else if clicked(&args, "read") {
+                TOAST_READS.lock().unwrap().push(jid.clone());
+                true
+            } else {
+                false
+            };
+            if let (true, Some(wake)) = (picked, TOAST_WAKE.get()) {
+                wake();
             }
             Ok(())
         }))?;
@@ -597,5 +613,7 @@ mod tests {
         let doc = XmlDocument::new().unwrap();
         doc.LoadXml(&HSTRING::from(toast_xml("A & B <x>", "it's \"fine\"", false))).unwrap();
         assert_eq!(doc.GetElementsByTagName(&HSTRING::from("selection")).unwrap().Length().unwrap(), 5);
+        // Mute and Mark as read
+        assert_eq!(doc.GetElementsByTagName(&HSTRING::from("action")).unwrap().Length().unwrap(), 2);
     }
 }

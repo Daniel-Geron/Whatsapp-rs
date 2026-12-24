@@ -7,6 +7,7 @@ mod backend;
 mod bidi;
 mod demo;
 mod docview;
+mod emoji;
 mod icon;
 mod format;
 mod kinds;

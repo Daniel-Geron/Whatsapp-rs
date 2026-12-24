@@ -1,6 +1,6 @@
 [package]
 name = "whatsapp-rs"
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 description = "A lightweight native WhatsApp client for Windows. No Electron, no browser engine."
 license = "MIT"
@@ -15,6 +15,8 @@ egui = { version = "0.38", default-features = false }
 # color emoji (Segoe UI Emoji's COLR glyphs)
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 unicode-segmentation = "1.13"
+# emoji names, categories and shortcodes for the pickers and ":name" suggestions
+emojis = "0.9"
 # voice messages: recording/playback (WASAPI), Opus in Ogg (pure Rust), MP3/AAC audio
 cpal = "0.18.2"
 rusty-opus = "1.0.2"

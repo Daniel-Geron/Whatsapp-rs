@@ -305,6 +305,22 @@ from a history sync"),
     crate::net::Net::Items { items: vec![(dana, crate::net::Item::New(m))], live: false }
 }
 
+/// `--demo`: Dana is online, Alex was last seen yesterday evening.
+pub fn presence() -> std::collections::HashMap<String, (bool, Option<i64>)> {
+    use chrono::{Duration, Local, TimeZone};
+    let yesterday = (Local::now() - Duration::days(1)).date_naive().and_hms_opt(21, 40, 0).and_then(|t| Local.from_local_datetime(&t).single()).map(|t| t.timestamp());
+    [("972501111111@s.whatsapp.net", (true, None)), ("15551234567@s.whatsapp.net", (false, yesterday))].into_iter().map(|(j, p)| (j.to_string(), p)).collect()
+}
+
+/// `--demo --missed`: two messages for Alex that came while the computer was offline.
+pub fn missed_event() -> crate::net::Net {
+    let alex = "15551234567@s.whatsapp.net".to_string();
+    let now = chrono::Utc::now().timestamp();
+    let m = |i: i64, text: &str| Msg { id: format!("MISSED{i}"), sender: alex.clone(), ts: now - 600 + i * 60, text: text.into(), status: Status::Delivered, ..Default::default() };
+    let items = vec![(alex.clone(), crate::net::Item::New(m(1, "Sent while your PC was asleep"))), (alex.clone(), crate::net::Item::New(m(2, "And one more")))];
+    crate::net::Net::Missed(items)
+}
+
 /// Made-up sticker art for `--demo`: a round face in a color picked by the hash.
 /// `--demo`'s animated sticker: the face cycling through colors.
 pub fn sticker_frames(hash: &str) -> Option<Vec<(egui::ColorImage, u32)>> {
