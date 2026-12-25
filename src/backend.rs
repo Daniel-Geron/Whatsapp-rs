@@ -346,3 +346,183 @@ fn test_placement(builder: ViewportBuilder) -> ViewportBuilder {
         _ => builder,
     }
 }
+
+/// For automated tests: the app with no window at all (`--demo` with `WRS_HEADLESS=<folder>`,
+/// see main.rs). Runs `WRS_SCRIPT` (steps below; `@file` reads them from a file) at
+/// `UI_TEST_SIZE` (1200,800). `s:name` saves `<folder>/name.png`; text copied or links opened
+/// go to `copied.txt` / `opened.txt` in the folder.
+pub fn headless<A: App>(make: impl FnOnce(&egui::Context) -> A, dir: &std::path::Path) {
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|s| s.animation_time = 0.0);
+    ctx.tessellation_options_mut(|o| o.prerasterized_discs = false);
+    let size = std::env::var("UI_TEST_SIZE").ok().and_then(|v| {
+        let mut it = v.split(',').filter_map(|n| n.trim().parse::<f32>().ok());
+        Some((it.next()?, it.next()?))
+    });
+    let (w, h) = size.unwrap_or((1200.0, 800.0));
+    let mut app = make(&ctx);
+    let mut script = Script::from_env();
+    let mut textures = Textures::default();
+    let start = Instant::now();
+    while !script.quit && start.elapsed().as_secs() < 900 {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+            time: Some(start.elapsed().as_secs_f64()),
+            // `WRS_UNFOCUSED=1`: as if another window had the focus (for notifications)
+            focused: std::env::var_os("WRS_UNFOCUSED").is_none(),
+            ..Default::default()
+        };
+        script.feed(&mut raw.events);
+        let mut full = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+            crate::motion::end_frame(ui.ctx());
+        });
+        for cmd in &full.platform_output.commands {
+            match cmd {
+                egui::OutputCommand::CopyText(t) => {
+                    crate::sys::test_note("copied.txt", t);
+                }
+                egui::OutputCommand::OpenUrl(u) => {
+                    crate::sys::test_note("opened.txt", &u.url);
+                }
+                _ => {}
+            }
+        }
+        for (id, deltas) in &full.textures_delta.set {
+            deltas.iter().for_each(|d| textures.set(*id, d));
+        }
+        if let Some(name) = script.shot.take() {
+            let ppp = full.pixels_per_point;
+            let prims = ctx.tessellate(std::mem::take(&mut full.shapes), ppp);
+            let (wi, hi) = ((w * ppp) as usize, (h * ppp) as usize);
+            let mut buf = vec![0u32; wi * hi];
+            let mut target = Target { buf: &mut buf, w: wi, h: hi };
+            raster::paint(&mut target, &textures, &prims, ppp);
+            let img = image::RgbImage::from_fn(wi as u32, hi as u32, |x, y| {
+                let p = buf[y as usize * wi + x as usize];
+                image::Rgb([(p >> 16) as u8, (p >> 8) as u8, p as u8])
+            });
+            if let Err(e) = img.save(dir.join(format!("{name}.png"))) {
+                eprintln!("{name}: {e}");
+            }
+        }
+        for id in &full.textures_delta.free {
+            textures.free(*id);
+        }
+        full.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    app.on_exit();
+}
+
+/// A test's steps, `seconds:step` separated by `;` (or lines in a file). Steps: `c:x,y` click,
+/// `r:x,y` right click, `2:x,y` double click, `m:x,y` move, `w:dy` wheel (points), `d:x,y` /
+/// `u:x,y` press / let go (drags), `k:Key` or `k:ctrl+shift+Key` key press, `t:text` typing,
+/// `p:text` paste, `s:name` picture, `q` quit. Times count from the start.
+#[derive(Default)]
+struct Script {
+    steps: std::collections::VecDeque<(f64, String)>,
+    start: Option<Instant>,
+    release: Vec<egui::Event>,
+    shot: Option<String>,
+    quit: bool,
+}
+
+impl Script {
+    fn from_env() -> Script {
+        let v = std::env::var("WRS_SCRIPT").unwrap_or_default();
+        let v = match v.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+            None => v,
+        };
+        let steps = v
+            .split([';', '\n'])
+            .filter_map(|s| {
+                let (t, step) = s.trim().split_once(':')?;
+                Some((t.trim().parse::<f64>().ok()?, step.trim_end_matches('\r').to_string()))
+            })
+            .collect();
+        Script { steps, start: Some(Instant::now()), ..Default::default() }
+    }
+
+    fn feed(&mut self, ev: &mut Vec<egui::Event>) {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        if !self.release.is_empty() {
+            ev.append(&mut self.release);
+            return;
+        }
+        let now = self.start.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        let Some((t, _)) = self.steps.front() else {
+            self.quit = true;
+            return;
+        };
+        if *t > now {
+            return;
+        }
+        let (_, step) = self.steps.pop_front().unwrap();
+        let (kind, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
+        let xy = || {
+            let mut it = arg.split(',').filter_map(|n| n.trim().parse::<f32>().ok());
+            pos2(it.next().unwrap_or(0.0), it.next().unwrap_or(0.0))
+        };
+        let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        match kind {
+            "c" | "r" | "2" => {
+                let p = xy();
+                let b = if kind == "r" { PointerButton::Secondary } else { PointerButton::Primary };
+                ev.push(Event::PointerMoved(p));
+                ev.push(button(p, b, true));
+                if kind == "2" {
+                    ev.push(button(p, b, false));
+                    ev.push(button(p, b, true));
+                }
+                self.release.push(button(p, b, false));
+            }
+            "m" => ev.push(Event::PointerMoved(xy())),
+            "d" | "u" => {
+                let p = xy();
+                ev.push(Event::PointerMoved(p));
+                ev.push(button(p, PointerButton::Primary, kind == "d"));
+            }
+            "w" => ev.push(Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, arg.parse().unwrap_or(0.0)),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            }),
+            "k" => {
+                let (mut mods, mut name) = (Modifiers::NONE, arg);
+                while let Some((m, rest)) = name.split_once('+').filter(|x| !x.1.is_empty()) {
+                    match m {
+                        "ctrl" => (mods.ctrl, mods.command) = (true, true),
+                        "shift" => mods.shift = true,
+                        "alt" => mods.alt = true,
+                        _ => break,
+                    }
+                    name = rest;
+                }
+                if mods.command && !mods.shift {
+                    match name {
+                        "C" => ev.push(Event::Copy),
+                        "X" => ev.push(Event::Cut),
+                        _ => {}
+                    }
+                }
+                match egui::Key::from_name(name) {
+                    Some(key) => {
+                        ev.push(Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: mods });
+                        self.release.push(Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: mods });
+                    }
+                    None => eprintln!("no such key: {name}"),
+                }
+            }
+            "t" => ev.push(Event::Text(arg.to_string())),
+            "p" => ev.push(Event::Paste(arg.replace("\\n", "\n"))),
+            "s" => self.shot = Some(arg.to_string()),
+            "q" => self.quit = true,
+            _ => eprintln!("unknown step: {step}"),
+        }
+    }
+}

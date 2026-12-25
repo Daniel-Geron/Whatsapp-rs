@@ -152,6 +152,9 @@ impl Drop for Recorder {
 }
 
 fn open_input(out: Arc<Mutex<Vec<f32>>>, level: Arc<AtomicU32>) -> Result<(cpal::Stream, u32), String> {
+    if crate::sys::headless() {
+        return Err("No microphone found.".into());
+    }
     let device = cpal::default_host().default_input_device().ok_or("No microphone found.")?;
     let config = device.default_input_config().map_err(|e| format!("Can't use the microphone: {e}"))?;
     let channels = config.channels() as usize;

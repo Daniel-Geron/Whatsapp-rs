@@ -31,6 +31,9 @@ pub fn first(text: &str) -> Option<String> {
 /// Opens a link in the browser, if it is a web link. Links come from other people's
 /// messages, so anything else (file:, search-ms:, an app's own scheme) is ignored.
 pub fn open(url: &str) {
+    if crate::sys::test_note("opened.txt", url) {
+        return;
+    }
     if is_web(url) {
         let _ = open::that_detached(url);
     } else {

@@ -13,11 +13,21 @@ use whatsapp_rust::types::events::Event;
 use whatsapp_rust::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, UploadOptions};
 
+mod calls;
+pub use calls::{CallNet, End, Phase, VideoEnds};
+
+/// Where status updates come from.
+pub const STATUS: &str = "status@broadcast";
+
 /// What the UI learns from the network.
 pub enum Net {
     Qr(String),
     /// The QR codes ran out without a scan; a click gets new ones.
     QrExpired,
+    /// The code to type on the phone to link by phone number, or why there's none.
+    PairCode(Result<String, String>),
+    /// The favourite chats, in the phone's order (the whole list each time).
+    Favorites(Vec<String>),
     Connected,
     Disconnected,
     LoggedOut(String),
@@ -64,6 +74,21 @@ pub enum Net {
     /// A group we created (id, subject).
     GroupCreated { jid: String, subject: String },
     Error(String),
+    /// Something about a call.
+    Call(CallNet),
+    /// Your photo ("") or a group's was changed (the new JPEG; None = removed), or why not.
+    Picture { target: String, result: Result<Option<Vec<u8>>, String> },
+    /// A call from the phone's call history; `peers` are who it may have been with (the
+    /// UI picks the one that isn't you).
+    CallLog { rec: crate::store::CallRec, peers: Vec<String> },
+    /// Your privacy settings: (category, value) as WhatsApp names them ("last", "contacts").
+    Privacy(Vec<(String, String)>),
+    /// Your blocked contacts.
+    Blocked(Vec<String>),
+    /// A group's invite link, or why not.
+    InviteLink { chat: String, result: Result<String, String> },
+    /// Your name or about was changed (true: the about), or why not.
+    ProfileSaved { about: bool, result: Result<String, String> },
 }
 
 /// What the contact / group info panel shows beyond the store.
@@ -98,11 +123,21 @@ pub enum ChatAct {
     PinMsg { id: String, sender: String, from_me: bool, on: bool },
     /// Join the group (the chat this is done to) with an invitation from `admin`.
     Join { code: String, expires: i64, admin: String },
+    /// Rename the group.
+    Subject(String),
+    /// Change the group's description ("" removes it).
+    Description(String),
+    /// Make a member an admin (true) or dismiss them as admin.
+    Admin(String, bool),
     /// Delete a message on this device and the phone, not for anyone else.
     DeleteForMe { id: String, sender: String, from_me: bool, ts: i64 },
     /// Mark a chat read or unread on every device (the phone keeps its own unread mark).
     /// `last` is the chat's newest message: (id, sender, from_me, ts).
     MarkRead { read: bool, last: Option<(String, String, bool, i64)> },
+    /// Clear the chat's messages on every device (the chat stays); `last` as above.
+    Clear { keep_starred: bool, last: Option<(String, String, bool, i64)> },
+    /// Delete the chat on every device.
+    Delete { last: Option<(String, String, bool, i64)> },
 }
 
 pub enum Meta {
@@ -110,6 +145,10 @@ pub enum Meta {
     Archived(bool),
     Muted(i64),
     Read(bool),
+    /// Cleared up to this time (unix secs) on another device.
+    Cleared(i64),
+    /// Deleted up to this time on another device.
+    Deleted(i64),
 }
 
 pub enum Item {
@@ -154,6 +193,9 @@ pub struct Conn {
     client: Arc<Mutex<Option<Arc<Client>>>>,
     tx: Sender<Net>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Your contacts, for posting a status (who may see it is narrowed by your status
+    /// privacy, synced from the phone).
+    status_contacts: Arc<Mutex<Vec<String>>>,
 }
 
 /// Uploads media, waiting and trying again (2, 5 and 10 s later) when WhatsApp's media
@@ -237,7 +279,7 @@ impl Conn {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let conn = Conn { rt, client: Arc::new(Mutex::new(None)), tx, wake };
+        let conn = Conn { rt, client: Arc::new(Mutex::new(None)), tx, wake, status_contacts: Arc::default() };
         conn.connect();
         conn
     }
@@ -305,6 +347,10 @@ impl Conn {
                 if !q.sender.is_empty() {
                     ctx.participant = Some(q.sender.clone());
                 }
+                // a private reply to a group message says which group
+                if !q.chat.is_empty() {
+                    ctx.remote_jid = Some(q.chat.clone());
+                }
                 let mut quoted = wa::Message::default();
                 quoted.conversation = Some(q.text.clone());
                 ctx.quoted_message = MessageField::some(quoted);
@@ -326,86 +372,10 @@ impl Conn {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
         let wake = self.wake.clone();
+        let contacts = self.status_contacts.lock().unwrap().clone();
         self.rt.spawn(async move {
             let r: Result<(), String> = async {
-                let data = std::fs::read(&path).map_err(|e| e.to_string())?;
-                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let mime = mime_for(&name);
-                let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-                let is_video_file = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "3gp");
-                let video = matches!(ext.as_str(), "mp4" | "m4v" | "mov").then(|| crate::media::mp4_info(&data)).flatten().filter(|v| v.playable);
-                if is_video_file && video.is_none() {
-                    let _ = tx.send(Net::Error(format!("Sent \"{name}\" as a file: WhatsApp only plays MP4 videos in H.264.")));
-                }
-                let msg = if let Some(v) = video {
-                    let thumb = crate::media::video_thumbnail(&path);
-                    let up = upload(&client, data, MediaType::Video).await?;
-                    let mut vm = wa::message::VideoMessage::default();
-                    vm.url = Some(up.url);
-                    vm.direct_path = Some(up.direct_path);
-                    vm.media_key = Some(up.media_key.to_vec());
-                    vm.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
-                    vm.file_sha256 = Some(up.file_sha256.to_vec());
-                    vm.file_length = Some(up.file_length);
-                    vm.media_key_timestamp = Some(up.media_key_timestamp);
-                    vm.mimetype = Some("video/mp4".into());
-                    vm.seconds = Some(v.seconds);
-                    if v.w > 0 && v.h > 0 {
-                        vm.width = Some(v.w);
-                        vm.height = Some(v.h);
-                    }
-                    vm.jpeg_thumbnail = thumb;
-                    if !caption.is_empty() {
-                        vm.caption = Some(caption.clone());
-                    }
-                    let mut m = wa::Message::default();
-                    m.video_message = MessageField::some(vm);
-                    m
-                } else if mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml" {
-                    let (w, h, thumb) = crate::media::thumbnail(&data).unwrap_or((0, 0, vec![]));
-                    let up = upload(&client, data, MediaType::Image).await?;
-                    let mut im = wa::message::ImageMessage::default();
-                    im.url = Some(up.url);
-                    im.direct_path = Some(up.direct_path);
-                    im.media_key = Some(up.media_key.to_vec());
-                    im.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
-                    im.file_sha256 = Some(up.file_sha256.to_vec());
-                    im.file_length = Some(up.file_length);
-                    im.media_key_timestamp = Some(up.media_key_timestamp);
-                    im.mimetype = Some(mime.to_string());
-                    if w > 0 {
-                        im.width = Some(w);
-                        im.height = Some(h);
-                    }
-                    if !thumb.is_empty() {
-                        im.jpeg_thumbnail = Some(thumb);
-                    }
-                    if !caption.is_empty() {
-                        im.caption = Some(caption.clone());
-                    }
-                    let mut m = wa::Message::default();
-                    m.image_message = MessageField::some(im);
-                    m
-                } else {
-                    let up = upload(&client, data, MediaType::Document).await?;
-                    let mut d = wa::message::DocumentMessage::default();
-                    d.url = Some(up.url);
-                    d.direct_path = Some(up.direct_path);
-                    d.media_key = Some(up.media_key.to_vec());
-                    d.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
-                    d.file_sha256 = Some(up.file_sha256.to_vec());
-                    d.file_length = Some(up.file_length);
-                    d.media_key_timestamp = Some(up.media_key_timestamp);
-                    d.mimetype = Some(mime.to_string());
-                    d.file_name = Some(name.clone());
-                    d.title = Some(name.clone());
-                    if !caption.is_empty() {
-                        d.caption = Some(caption.clone());
-                    }
-                    let mut m = wa::Message::default();
-                    m.document_message = MessageField::some(d);
-                    m
-                };
+                let msg = media_message(&client, &path, &caption, &tx).await?;
                 // let the UI show the real media message (thumbnail, file name) right away
                 if let Some(Item::New(mut local)) = convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
                     local.status = Status::Pending;
@@ -416,10 +386,60 @@ impl Conn {
                     let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(local))], live: false });
                     wake();
                 }
-                send_with_id(&client, &chat, id.clone(), msg, ephemeral).await
+                if chat == STATUS {
+                    post_status(&client, &id, msg, contacts).await
+                } else {
+                    send_with_id(&client, &chat, id.clone(), msg, ephemeral).await
+                }
             }
             .await;
             let _ = tx.send(Net::Sent { chat, id, error: r.err() });
+            wake();
+        });
+    }
+
+    /// Who sees your status updates, as set on the phone ("My contacts", …), once known.
+    pub fn status_audience(&self) -> Option<String> {
+        use wa::sync_action_value::status_privacy_action::StatusDistributionMode as M;
+        let a = self.client()?.status().audience()?;
+        let n = a.user_jid.len();
+        let people = if n == 1 { "1 contact".to_string() } else { format!("{n} contacts") };
+        Some(match a.mode.map(|m| m.as_known()) {
+            Some(Some(M::ALLOW_LIST)) => format!("Only share with {people}"),
+            Some(Some(M::DENY_LIST)) => format!("My contacts except {people}"),
+            Some(Some(M::CONTACTS)) => "My contacts".into(),
+            None if n == 0 => "My contacts".into(),
+            Some(Some(M::CLOSE_FRIENDS)) => "Close friends".into(),
+            _ => "A custom list".into(),
+        })
+    }
+
+    /// Who you post a status for: your contacts (your status privacy narrows it).
+    pub fn set_status_contacts(&self, contacts: Vec<String>) {
+        *self.status_contacts.lock().unwrap() = contacts;
+    }
+
+    /// Posts a text status on a coloured background (0xAARRGGBB).
+    pub fn post_text_status(&self, id: String, text: String, argb: u32) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        let contacts = self.status_contacts.lock().unwrap().clone();
+        self.rt.spawn(async move {
+            let mut t = wa::message::ExtendedTextMessage::default();
+            t.text = Some(text);
+            t.background_argb = Some(argb);
+            t.text_argb = Some(0xFFFF_FFFF);
+            t.font = Some(wa::message::extended_text_message::FontType::SYSTEM);
+            let mut msg = wa::Message::default();
+            msg.extended_text_message = MessageField::some(t);
+            if let Some(Item::New(mut local)) = convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
+                local.status = Status::Pending;
+                let _ = tx.send(Net::Items { items: vec![(STATUS.to_string(), Item::New(local))], live: false });
+                wake();
+            }
+            let r = post_status(&client, &id, msg, contacts).await;
+            let _ = tx.send(Net::Sent { chat: STATUS.to_string(), id, error: r.err() });
             wake();
         });
     }
@@ -711,6 +731,63 @@ impl Conn {
         });
     }
 
+    /// Asks for a code to type on the phone instead of scanning the QR code.
+    pub fn pair_phone(&self, number: String) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        // UI tests: a made-up code, so no real number is ever sent one
+        if let Ok(code) = std::env::var("UI_TEST_PAIR_CODE") {
+            let _ = tx.send(Net::PairCode(Ok(code)));
+            wake();
+            return;
+        }
+        self.rt.spawn(async move {
+            let options = whatsapp_rust::pair_code::PairCodeOptions { phone_number: number, ..Default::default() };
+            let r = client.pair_with_code(options).await.map_err(|e| {
+                let e = e.to_string();
+                log::warn!("pair code: {e}");
+                let l = e.to_lowercase();
+                if l.contains("short") || l.contains("required") {
+                    "That number is too short. Type it with the country code.".to_string()
+                } else if l.contains("international") {
+                    "Start with the country code (like 1 or 972), not 0.".to_string()
+                } else if l.contains("bad-request") || l.contains("rate") || l.contains("429") {
+                    "WhatsApp refused that number for now. Check it, or wait a few minutes and try again.".to_string()
+                } else {
+                    format!("Couldn't get a code: {e}")
+                }
+            });
+            let _ = tx.send(Net::PairCode(r));
+            wake();
+        });
+    }
+
+    /// Replaces the favourite chats on every device.
+    pub fn set_favorites(&self, list: Vec<String>) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let mut value = wa::SyncActionValue::default();
+            let mut fav = wa::sync_action_value::FavoritesAction::default();
+            fav.favorites = list
+                .into_iter()
+                .map(|id| {
+                    let mut f = wa::sync_action_value::favorites_action::Favorite::default();
+                    f.id = Some(id);
+                    f
+                })
+                .collect();
+            value.favorites_action = MessageField::some(fav);
+            value.timestamp = Some(chrono::Utc::now().timestamp_millis());
+            if let Err(e) = client.send_app_state_action(&whatsapp_rust::schemas::FAVORITES, &[], &value).await {
+                let _ = tx.send(Net::Error(format!("Couldn't change favourites on your phone: {e}")));
+                wake();
+            }
+        });
+    }
+
     /// About text / group members and settings, for the info panel.
     pub fn chat_info(&self, chat: String) {
         let Some(client) = self.client() else { return };
@@ -744,6 +821,18 @@ impl Conn {
                     ChatAct::Block(true) => client.blocking().block(&j).await.map_err(|e| s(&e)),
                     ChatAct::Block(false) => client.blocking().unblock(&j).await.map_err(|e| s(&e)),
                     ChatAct::Leave => client.groups().leave(j).await.map_err(|e| s(&e)),
+                    ChatAct::Subject(t) => {
+                        let t = whatsapp_rust::GroupSubject::new(t.trim()).map_err(|e| s(&e))?;
+                        client.groups().set_subject(j, t).await.map_err(|e| s(&e))
+                    }
+                    ChatAct::Description(t) => {
+                        let d = if t.trim().is_empty() { None } else { Some(whatsapp_rust::GroupDescription::new(t.trim()).map_err(|e| s(&e))?) };
+                        client.groups().set_description(j, d, whatsapp_rust::PreviousDescription::Resolve).await.map_err(|e| s(&e))
+                    }
+                    ChatAct::Admin(w, on) => {
+                        let who = parse(std::slice::from_ref(w));
+                        if *on { client.groups().promote_participants(j, &who).await } else { client.groups().demote_participants(j, &who).await }.map(|_| ()).map_err(|e| s(&e))
+                    }
                     ChatAct::Add(v) => client.groups().add_participants(j, &parse(v)).await.map(|_| ()).map_err(|e| s(&e)),
                     ChatAct::Remove(w) => client.groups().remove_participants(j, &parse(std::slice::from_ref(w))).await.map(|_| ()).map_err(|e| s(&e)),
                     ChatAct::Ephemeral(secs) => {
@@ -786,16 +875,19 @@ impl Conn {
                         client.chat_actions().delete_message_for_me(&r, true, Some(*ts)).await.map_err(|e| s(&e))
                     }
                     ChatAct::MarkRead { read, last } => {
-                        let range = match last {
-                            Some((id, sender, from_me, ts)) => {
-                                let sj = sender.parse::<Jid>().ok();
-                                let mid = MessageId::try_from(id.as_str()).map_err(|e| s(&e))?;
-                                let r = MessageRef::new(&j, mid, sj.as_ref(), *from_me).map_err(|e| s(&e))?;
-                                Some(whatsapp_rust::message_range(*ts, None, [(r, *ts)]))
-                            }
-                            None => None,
-                        };
+                        let range = last_range(&j, last).map_err(|e| s(&e))?;
                         client.chat_actions().mark_chat_as_read(&j, *read, range).await.map_err(|e| s(&e))
+                    }
+                    ChatAct::Clear { keep_starred, last } => {
+                        let range = last_range(&j, last).map_err(|e| s(&e))?;
+                        let options = whatsapp_rust::ClearChatOptions::default()
+                            .with_starred_messages(if *keep_starred { whatsapp_rust::StarredMessages::Keep } else { whatsapp_rust::StarredMessages::Delete })
+                            .with_media(whatsapp_rust::MediaDeletion::Keep);
+                        client.chat_actions().clear_chat_with_options(&j, options, range).await.map_err(|e| s(&e))
+                    }
+                    ChatAct::Delete { last } => {
+                        let range = last_range(&j, last).map_err(|e| s(&e))?;
+                        client.chat_actions().delete_chat(&j, false, range).await.map_err(|e| s(&e))
                     }
                 }
             }
@@ -807,6 +899,10 @@ impl Conn {
                     ChatAct::Block(true) => "block",
                     ChatAct::Block(false) => "unblock",
                     ChatAct::Leave => "leave the group",
+                    ChatAct::Subject(_) => "rename the group",
+                    ChatAct::Description(_) => "change the description",
+                    ChatAct::Admin(_, true) => "make them an admin",
+                    ChatAct::Admin(_, false) => "dismiss them as admin",
                     ChatAct::Add(_) => "add members",
                     ChatAct::Remove(_) => "remove the member",
                     ChatAct::Ephemeral(_) => "change disappearing messages",
@@ -817,9 +913,11 @@ impl Conn {
                     ChatAct::DeleteForMe { .. } => "delete the message on your phone",
                     ChatAct::MarkRead { read: true, .. } => "mark the chat as read on your phone",
                     ChatAct::MarkRead { read: false, .. } => "mark the chat as unread on your phone",
+                    ChatAct::Clear { .. } => "clear the chat on your phone",
+                    ChatAct::Delete { .. } => "delete the chat on your phone",
                 };
                 let _ = tx.send(Net::Error(format!("Couldn't {what}: {e}")));
-            } else if matches!(act, ChatAct::Add(_) | ChatAct::Remove(_) | ChatAct::Ephemeral(_) | ChatAct::Block(_)) {
+            } else if matches!(act, ChatAct::Add(_) | ChatAct::Remove(_) | ChatAct::Ephemeral(_) | ChatAct::Block(_) | ChatAct::Description(_) | ChatAct::Admin(..)) {
                 for n in load_info(&client, &chat).await {
                     let _ = tx.send(n);
                 }
@@ -1077,6 +1175,40 @@ impl Conn {
         });
     }
 
+    /// Sets your profile photo (`target` "") or a group's to this JPEG, or removes it (None).
+    pub fn set_picture(&self, target: String, jpeg: Option<Vec<u8>>) {
+        let Some(client) = self.client() else { return };
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        self.rt.spawn(async move {
+            let r: Result<(), String> = async {
+                let s = |e: &dyn std::fmt::Display| e.to_string();
+                if target.is_empty() {
+                    match jpeg.clone() {
+                        Some(b) => client.profile().set_profile_picture(b).await.map(|_| ()).map_err(|e| s(&e)),
+                        None => client.profile().remove_profile_picture().await.map(|_| ()).map_err(|e| s(&e)),
+                    }
+                } else {
+                    let j: Jid = target.parse().map_err(|_| "bad group".to_string())?;
+                    match jpeg.clone() {
+                        Some(b) => client.groups().set_profile_picture(j, b).await.map(|_| ()).map_err(|e| s(&e)),
+                        None => client.groups().remove_profile_picture(j).await.map(|_| ()).map_err(|e| s(&e)),
+                    }
+                }
+            }
+            .await;
+            let result = r.map(|_| jpeg).map_err(|e| {
+                log::warn!("picture: {e}");
+                if e.contains("not-authorized") || e.contains("403") || e.contains("forbidden") {
+                    "Only group admins can change the group photo.".to_string()
+                } else {
+                    "Couldn't change the photo. Try again.".to_string()
+                }
+            });
+            let _ = tx.send(Net::Picture { target, result });
+            wake();
+        });
+    }
+
     pub fn fetch_groups(&self) {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
@@ -1087,6 +1219,96 @@ impl Conn {
                 let _ = tx.send(Net::Groups(v));
                 wake();
             }
+        });
+    }
+
+    /// Your privacy settings and blocked contacts (for Settings → Privacy).
+    pub fn privacy(&self) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            match client.fetch_privacy_settings().await {
+                Ok(r) => {
+                    let v = r.settings.iter().map(|x| (privacy_wire(&format!("{:?}", x.category)), privacy_wire(&format!("{:?}", x.value)))).collect();
+                    let _ = tx.send(Net::Privacy(v));
+                }
+                Err(e) => {
+                    let _ = tx.send(Net::Error(format!("Couldn't load your privacy settings: {e}")));
+                }
+            }
+            if let Ok(list) = client.blocking().get_blocklist().await {
+                let _ = tx.send(Net::Blocked(list.iter().map(|b| jid_str(&b.jid)).collect()));
+            }
+            wake();
+        });
+    }
+
+    /// Changes one privacy setting ("last", "online", "profile", "status", "groupadd",
+    /// "readreceipts") to "all", "contacts", "none" or "match_last_seen".
+    pub fn set_privacy(&self, category: String, value: String) {
+        use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory as C, PrivacyValue as V};
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let c = match category.as_str() {
+                "last" => C::Last,
+                "online" => C::Online,
+                "profile" => C::Profile,
+                "status" => C::Status,
+                "groupadd" => C::GroupAdd,
+                "readreceipts" => C::ReadReceipts,
+                other => C::Other(other.to_string()),
+            };
+            let v = match value.as_str() {
+                "all" => V::All,
+                "contacts" => V::Contacts,
+                "none" => V::None,
+                "match_last_seen" => V::MatchLastSeen,
+                other => V::Other(other.to_string()),
+            };
+            if let Err(e) = client.set_privacy_setting(c, v).await {
+                let _ = tx.send(Net::Error(format!("Couldn't change the privacy setting: {e}")));
+                // show what it really is again
+                if let Ok(r) = client.fetch_privacy_settings().await {
+                    let v = r.settings.iter().map(|x| (privacy_wire(&format!("{:?}", x.category)), privacy_wire(&format!("{:?}", x.value)))).collect();
+                    let _ = tx.send(Net::Privacy(v));
+                }
+            }
+            wake();
+        });
+    }
+
+    /// Changes your name (`about: false`) or about as your contacts see it.
+    pub fn set_profile(&self, about: bool, text: String) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r = if about {
+                client.profile().set_status_text(&text).await.map_err(|e| e.to_string())
+            } else {
+                client.profile().set_push_name(&text).await.map(|_| ()).map_err(|e| e.to_string())
+            };
+            let _ = tx.send(Net::ProfileSaved { about, result: r.map(|_| text) });
+            wake();
+        });
+    }
+
+    /// A group's invite link (`reset`: a new one, so the old stops working).
+    pub fn invite_link(&self, chat: String, reset: bool) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r = match chat.parse::<Jid>() {
+                Ok(j) => client.groups().get_invite_link(j, reset).await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let r = r.map(|code| if code.starts_with("http") { code } else { format!("https://chat.whatsapp.com/{code}") });
+            let _ = tx.send(Net::InviteLink { chat, result: r });
+            wake();
         });
     }
 
@@ -1109,6 +1331,179 @@ impl Conn {
         }
         self.rt.shutdown_timeout(std::time::Duration::from_millis(500));
     }
+}
+
+/// The message for a file: an MP4 video WhatsApp can play, a photo, or else a document;
+/// uploaded first.
+async fn media_message(client: &Client, path: &std::path::Path, caption: &str, tx: &Sender<Net>) -> Result<wa::Message, String> {
+    let caption = caption.to_string();
+    let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mime = mime_for(&name);
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let is_video_file = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "3gp");
+    let video = matches!(ext.as_str(), "mp4" | "m4v" | "mov").then(|| crate::media::mp4_info(&data)).flatten().filter(|v| v.playable);
+    if is_video_file && video.is_none() {
+        let _ = tx.send(Net::Error(format!("Sent \"{name}\" as a file: WhatsApp only plays MP4 videos in H.264.")));
+    }
+    let msg = if let Some(v) = video {
+        let thumb = crate::media::video_thumbnail(path);
+        let up = upload(&client, data, MediaType::Video).await?;
+        let mut vm = wa::message::VideoMessage::default();
+        vm.url = Some(up.url);
+        vm.direct_path = Some(up.direct_path);
+        vm.media_key = Some(up.media_key.to_vec());
+        vm.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+        vm.file_sha256 = Some(up.file_sha256.to_vec());
+        vm.file_length = Some(up.file_length);
+        vm.media_key_timestamp = Some(up.media_key_timestamp);
+        vm.mimetype = Some("video/mp4".into());
+        vm.seconds = Some(v.seconds);
+        if v.w > 0 && v.h > 0 {
+            vm.width = Some(v.w);
+            vm.height = Some(v.h);
+        }
+        vm.jpeg_thumbnail = thumb;
+        if !caption.is_empty() {
+            vm.caption = Some(caption.clone());
+        }
+        let mut m = wa::Message::default();
+        m.video_message = MessageField::some(vm);
+        m
+    } else if mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml" {
+        let (w, h, thumb) = crate::media::thumbnail(&data).unwrap_or((0, 0, vec![]));
+        let up = upload(&client, data, MediaType::Image).await?;
+        let mut im = wa::message::ImageMessage::default();
+        im.url = Some(up.url);
+        im.direct_path = Some(up.direct_path);
+        im.media_key = Some(up.media_key.to_vec());
+        im.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+        im.file_sha256 = Some(up.file_sha256.to_vec());
+        im.file_length = Some(up.file_length);
+        im.media_key_timestamp = Some(up.media_key_timestamp);
+        im.mimetype = Some(mime.to_string());
+        if w > 0 {
+            im.width = Some(w);
+            im.height = Some(h);
+        }
+        if !thumb.is_empty() {
+            im.jpeg_thumbnail = Some(thumb);
+        }
+        if !caption.is_empty() {
+            im.caption = Some(caption.clone());
+        }
+        let mut m = wa::Message::default();
+        m.image_message = MessageField::some(im);
+        m
+    } else {
+        let up = upload(&client, data, MediaType::Document).await?;
+        let mut d = wa::message::DocumentMessage::default();
+        d.url = Some(up.url);
+        d.direct_path = Some(up.direct_path);
+        d.media_key = Some(up.media_key.to_vec());
+        d.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+        d.file_sha256 = Some(up.file_sha256.to_vec());
+        d.file_length = Some(up.file_length);
+        d.media_key_timestamp = Some(up.media_key_timestamp);
+        d.mimetype = Some(mime.to_string());
+        d.file_name = Some(name.clone());
+        d.title = Some(name.clone());
+        if !caption.is_empty() {
+            d.caption = Some(caption.clone());
+        }
+        let mut m = wa::Message::default();
+        m.document_message = MessageField::some(d);
+        m
+    };
+    Ok(msg)
+}
+
+/// Posts a status to the people your status privacy (synced from the phone) allows. If it
+/// isn't known yet, or is a list this client can't apply, nothing is posted: better than
+/// showing it to someone you excluded.
+async fn post_status(client: &Client, id: &str, msg: wa::Message, contacts: Vec<String>) -> Result<(), String> {
+    use wa::sync_action_value::status_privacy_action::StatusDistributionMode as M;
+    use whatsapp_rust::StatusPrivacySetting as P;
+    let Some(a) = client.status().audience() else {
+        return Err("your status privacy hasn't come from your phone yet. Open Status privacy on your phone once, then try again".into());
+    };
+    let listed: Vec<String> = a.user_jid.clone();
+    let (to, privacy) = match a.mode.map(|m| m.as_known()) {
+        Some(Some(M::ALLOW_LIST)) => (listed, P::AllowList),
+        Some(Some(M::DENY_LIST)) => (contacts.into_iter().filter(|j| !listed.contains(j)).collect(), P::DenyList),
+        Some(Some(M::CONTACTS)) => (contacts, P::Contacts),
+        None if listed.is_empty() => (contacts, P::Contacts),
+        _ => return Err("your status is shared with a list (close friends or a custom list); post it from your phone".into()),
+    };
+    let jids: Vec<Jid> = to.iter().filter_map(|j| j.parse::<Jid>().ok()).collect();
+    if jids.is_empty() {
+        return Err("nobody to show it to".into());
+    }
+    let mid = MessageId::try_from(id).map_err(|e| e.to_string())?;
+    let opts = whatsapp_rust::StatusSendOptions::default().with_privacy(privacy).with_message_id(mid);
+    client.status().send_raw(msg, &jids, opts).await.map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// A privacy category or value's `Debug` name as WhatsApp spells it on the wire
+/// (`ReadReceipts` → "readreceipts", `MatchLastSeen` → "match_last_seen").
+fn privacy_wire(debug: &str) -> String {
+    if let Some(inner) = debug.strip_prefix("Other(\"").and_then(|r| r.strip_suffix("\")")) {
+        return inner.to_string();
+    }
+    match debug {
+        "GroupAdd" => "groupadd".into(),
+        "ReadReceipts" => "readreceipts".into(),
+        "CallAdd" => "calladd".into(),
+        "DefenseMode" => "defense".into(),
+        "ContactBlacklist" => "contact_blacklist".into(),
+        "MatchLastSeen" => "match_last_seen".into(),
+        "OnStandard" => "on_standard".into(),
+        d => d.to_lowercase(),
+    }
+}
+
+/// A call history record from the phone, for the Calls tab.
+fn call_rec(creator: Option<&Jid>, from_me: bool, id: &str, r: &wa::CallLogRecord) -> Option<Net> {
+    use wa::call_log_record::CallResult as R;
+    use crate::store::CallResult as C;
+    let result = match r.call_result {
+        Some(R::CONNECTED) => C::Connected,
+        Some(R::REJECTED) => C::Declined,
+        Some(R::ACCEPTEDELSEWHERE) => C::Elsewhere,
+        Some(R::ONGOING) | Some(R::UPCOMING) => return None,
+        Some(R::MISSED) => C::Missed,
+        _ if from_me => C::NoAnswer,
+        _ => C::Missed,
+    };
+    let mut ts = r.start_time.unwrap_or(0);
+    if ts > 100_000_000_000 {
+        ts /= 1000;
+    }
+    if ts <= 0 {
+        return None;
+    }
+    let mut peers = vec![];
+    if let Some(g) = r.group_jid.as_ref().filter(|g| !g.is_empty()) {
+        peers.push(g.clone());
+    } else {
+        if !from_me {
+            peers.extend(creator.map(jid_str));
+        }
+        peers.extend(r.participants.iter().filter_map(|p| p.user_jid.clone()));
+        if from_me {
+            peers.extend(creator.map(jid_str));
+        }
+    }
+    let rec = crate::store::CallRec {
+        id: r.call_id.clone().unwrap_or_else(|| id.to_string()),
+        peer: String::new(),
+        from_me,
+        video: r.is_video.unwrap_or(false),
+        result,
+        secs: if result == C::Connected { r.duration.unwrap_or(0).max(0) } else { 0 },
+        ts,
+    };
+    Some(Net::CallLog { rec, peers })
 }
 
 /// The info panel's data for a chat (plus any LID ↔ number pairs learned on the way).
@@ -1211,7 +1606,8 @@ pub fn mime_for(name: &str) -> &'static str {
 
 /// Read receipts grouped by where they go: (chat to address, group member) -> ids.
 fn read_groups(chat: &str, ids: Vec<(String, String, String)>) -> Vec<((String, Option<String>), Vec<String>)> {
-    let group = chat.ends_with("@g.us");
+    // a status update's "seen" goes to status@broadcast, naming who posted it
+    let group = chat.ends_with("@g.us") || chat == STATUS;
     let mut out: Vec<((String, Option<String>), Vec<String>)> = vec![];
     for (id, sender, via) in ids {
         let key = if group {
@@ -1238,6 +1634,21 @@ async fn learn_lid(client: &Client, jid: &Jid, emit: &impl Fn(Net)) {
     }
 }
 
+/// The "up to this message" part of chat-wide actions (read, clear, delete): the chat's
+/// newest message as (id, sender, from_me, unix secs).
+fn last_range(chat: &Jid, last: &Option<(String, String, bool, i64)>) -> Result<Option<wa::sync_action_value::SyncActionMessageRange>, String> {
+    let Some((id, sender, from_me, ts)) = last else { return Ok(None) };
+    let sj = sender.parse::<Jid>().ok();
+    let mid = MessageId::try_from(id.as_str()).map_err(|e| e.to_string())?;
+    let r = MessageRef::new(chat, mid, sj.as_ref(), *from_me).map_err(|e| e.to_string())?;
+    Ok(Some(whatsapp_rust::message_range(*ts, None, [(r, *ts)])))
+}
+
+/// Unix seconds from a sync action's time, which may be in milliseconds.
+fn secs(t: i64) -> i64 {
+    if t > 100_000_000_000 { t / 1000 } else { t }
+}
+
 async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + Clone + Send + Sync + 'static) {
     // events about a chat can name it by its LID; learn the phone number first
     match &*ev {
@@ -1260,6 +1671,8 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
         Event::MuteUpdate(e) => learn_lid(&client, &e.jid, &emit).await,
         Event::MarkChatAsReadUpdate(e) => learn_lid(&client, &e.jid, &emit).await,
         Event::DeleteMessageForMeUpdate(e) => learn_lid(&client, &e.chat_jid, &emit).await,
+        Event::DeleteChatUpdate(e) => learn_lid(&client, &e.jid, &emit).await,
+        Event::ClearChatUpdate(e) => learn_lid(&client, &e.jid, &emit).await,
         _ => {}
     }
     match &*ev {
@@ -1307,10 +1720,9 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
                         }
                     }
                 }
-                if chat == "status@broadcast" {
-                    continue;
-                }
-                if chat.ends_with("@broadcast") {
+                // status updates stay together under status@broadcast; other broadcast lists
+                // show as the sender's chat
+                if chat.ends_with("@broadcast") && chat != STATUS {
                     chat = jid_str(&src.sender);
                 }
                 let sender = if src.is_from_me { String::new() } else { jid_str(&src.sender) };
@@ -1389,6 +1801,19 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
             let on = !matches!(p.state, ChatActivity::Idle);
             emit(Net::Typing { chat: jid_str(&p.source.chat), who: jid_str(&p.source.sender), on });
         }
+        Event::IncomingCall(c) => calls::on_incoming(c, &client, &emit).await,
+        Event::MissedCall(m) => calls::on_missed(m, &client, &emit).await,
+        Event::CallEndedElsewhere(e) => calls::on_elsewhere(e, &emit),
+        Event::CallLogSync(c) => {
+            if let Some(n) = call_rec(Some(&c.call_creator_jid), c.from_me, &c.call_id, &c.record) {
+                emit(n);
+            }
+        }
+        Event::CallLogHistory(c) => {
+            if let Some(n) = c.from_me.and_then(|me| call_rec(c.call_creator_jid.as_ref(), me, "", &c.record)) {
+                emit(n);
+            }
+        }
         Event::Presence(p) => {
             let online = matches!(p.status, PresenceStatus::Available);
             emit(Net::Presence { who: jid_str(&p.from), online, last_seen: p.last_seen.map(|t| t.as_secs()) });
@@ -1446,6 +1871,17 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
         Event::MarkChatAsReadUpdate(r) => {
             emit(Net::ChatMeta { jid: jid_str(&r.jid), meta: Meta::Read(r.action.read.unwrap_or(false)) });
         }
+        Event::DeleteChatUpdate(d) => {
+            let upto = d.action.message_range.as_option().and_then(|r| r.last_message_timestamp).map(secs).unwrap_or_else(|| d.timestamp.as_secs());
+            emit(Net::ChatMeta { jid: jid_str(&d.jid), meta: Meta::Deleted(upto) });
+        }
+        Event::ClearChatUpdate(c) => {
+            let upto = c.action.message_range.as_option().and_then(|r| r.last_message_timestamp).map(secs).unwrap_or_else(|| c.timestamp.as_secs());
+            emit(Net::ChatMeta { jid: jid_str(&c.jid), meta: Meta::Cleared(upto) });
+        }
+        Event::FavoritesUpdate(f) => {
+            emit(Net::Favorites(f.action.favorites.iter().filter_map(|x| x.id.clone()).collect()));
+        }
         Event::GroupUpdate(_) => {
             // subjects can change; a cheap refresh of all subjects
             let c = client.clone();
@@ -1499,9 +1935,10 @@ fn convert_history(h: &wa::HistorySync) -> History {
     }
     for c in &h.conversations {
         let id = c.id.clone();
-        if id == "status@broadcast" || id.is_empty() {
+        if id.is_empty() {
             continue;
         }
+        let status = id == STATUS;
         if let (Some(lid), Some(pn)) = (&c.lid_jid, &c.pn_jid) {
             out.lids.push((lid.clone(), pn.clone()));
         } else if id.ends_with("@lid") {
@@ -1558,7 +1995,14 @@ fn convert_history(h: &wa::HistorySync) -> History {
             let item = match item {
                 Item::New(mut m) => {
                     // the phone keeps who got and read it in the receipts, not always in `status`
-                    m.status = if from_me { status_of(w.status).max(receipts_status(&w.user_receipt).unwrap_or(Status::Sent)) } else { Status::Read };
+                    m.status = if from_me {
+                        status_of(w.status).max(receipts_status(&w.user_receipt).unwrap_or(Status::Sent))
+                    } else if status {
+                        // a status update you haven't seen yet says so
+                        status_of(w.status).max(Status::Delivered)
+                    } else {
+                        Status::Read
+                    };
                     m.starred = w.starred.unwrap_or(false);
                     for pu in &w.poll_updates {
                         let (Some(k), Some(v)) = (pu.poll_update_message_key.as_option(), pu.vote.as_option()) else { continue };
@@ -1616,7 +2060,9 @@ fn ctx_quote(ctx: Option<&wa::ContextInfo>) -> (Option<Quote>, bool) {
                 s
             })
             .unwrap_or_default();
-        Quote { id: id.clone(), sender: c.participant.clone().unwrap_or_default(), text }
+        // a private reply to a group message names the group
+        let chat = c.remote_jid.clone().filter(|j| j.ends_with("@g.us") || j == STATUS).unwrap_or_default();
+        Quote { id: id.clone(), sender: c.participant.clone().unwrap_or_default(), text, chat }
     });
     (quote, forwarded)
 }
@@ -1886,6 +2332,7 @@ fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, p
         ctx = None;
     } else if let Some(t) = m.extended_text_message.as_option() {
         out.text = t.text.clone().unwrap_or_default();
+        out.bg = t.background_argb.unwrap_or(0);
         ctx = t.context_info.as_option();
         let title = t.title.clone().unwrap_or_default();
         let thumb = t.jpeg_thumbnail.clone().unwrap_or_default();
@@ -2104,6 +2551,15 @@ mod tests {
         assert_eq!(receipts_status(&[r(Some(1), Some(2))]), Some(Status::Read));
         // a group: one has read it, one only got it
         assert_eq!(receipts_status(&[r(Some(1), Some(2)), r(Some(1), None)]), Some(Status::Delivered));
+    }
+
+    #[test]
+    fn privacy_names_match_the_wire() {
+        assert_eq!(privacy_wire("ReadReceipts"), "readreceipts");
+        assert_eq!(privacy_wire("GroupAdd"), "groupadd");
+        assert_eq!(privacy_wire("MatchLastSeen"), "match_last_seen");
+        assert_eq!(privacy_wire("Contacts"), "contacts");
+        assert_eq!(privacy_wire("Other(\"calladd2\")"), "calladd2");
     }
 
     #[test]

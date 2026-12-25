@@ -46,7 +46,7 @@ fn money_of(m: &wa::Money) -> String {
     money((m.value.unwrap_or(0) as f64 * 1000.0 / offset).round() as i64, m.currency_code.as_deref().unwrap_or(""))
 }
 
-fn length(secs: i64) -> String {
+pub(crate) fn length(secs: i64) -> String {
     if secs >= 3600 { format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60) } else { format!("{}:{:02}", secs / 60, secs % 60) }
 }
 

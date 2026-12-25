@@ -58,7 +58,7 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **Voice messages:** play them in the chat with a waveform you can click to jump, and 1× / 1.5× / 2× speed (faster, but not higher-pitched). With the message box empty, the send button becomes a microphone: click it to **record** one, then send (Enter) or throw it away (Esc).
 - **Polls:** see the options, live vote counts and who voted (hover an option), and click to vote. **+** → *Poll* creates one, with one or several answers allowed.
 - **Stickers:** stickers in chats show as real images (downloaded once and kept in a local cache). The picker next to the emoji button has a **Stickers** tab with your **favorite stickers from the phone**, the ones you sent recently and the ones you got in chats; click one to send it. Right-click a sticker to add it to or remove it from favorites (favorites added here stay on this computer). Animated stickers play when they come into view (for a few seconds, at least once through) and again when you hover them; in the picker they play while hovered.
-- **Star and forward:** right-click a message → *Star* (⋯ → *Starred messages* lists them) or *Forward*. The forward window shows what you're sending, searches chats and contacts, works from the keyboard, and can send a note along.
+- **Star and forward:** right-click a message → *Star* (the ☆ on the left bar lists them all; a chat's info panel lists just that chat's) or *Forward*. The forward window shows what you're sending, searches chats and contacts, works from the keyboard, and can send a note along.
 - **Select several messages:** right-click a message → *Select*, then click more (Shift+click picks everything in between) to **forward, delete, star, copy or save** them together. Esc stops.
 - **Pinned messages:** right-click a message → *Pin for everyone*. Pinned messages show in a bar at the top of the chat; click it to jump to them.
 - **Contacts and places:** shared contacts show as cards (message them or copy the number), and **+** → *Contact* sends one. Locations show a map picture and open in Google Maps.
@@ -67,41 +67,56 @@ It draws its UI with [egui](https://github.com/emilk/egui) through a small CPU r
 - **Media, inside the app:** photos and videos show sharp in the chat (downloaded in the background, like on the phone; videos over 16 MB wait for a click), and a copy sent in HD replaces the first, smaller one. Click to open photos, stickers, **videos** (with play/pause, a seek bar, Space and ←/→), **GIFs** (on a loop), **PDFs** and text files in a full-window viewer (the mouse wheel zooms photos); music sent as a file plays in the chat like a voice message. Other files open in their own app. Nothing goes to *Downloads* unless you ask (the viewer's download button, or right-click → *Save to Downloads*). Received programs (`.exe`, scripts, shortcuts…) are never run from a click: they're saved and shown in their folder.
 - **Emoji:** the picker has all the single-picture emoji (not yet flags or skin tones) in WhatsApp's categories, with tabs to jump between them and a search box (*heart*, *thumbs*, *party*…); the ones you use show first. Or type `:` and a name in the message box (`:joy`) and pick from the suggestions with Tab or Enter.
 - **Hover a message** for a react button beside it and a ⌄ in its corner that opens its menu. The reaction bar shows yours highlighted (click it again to take it back), and **+** reacts with any emoji.
-- **Keyboard:** Ctrl+N new chat, Ctrl+Shift+N new group, Ctrl+E archive, Ctrl+Shift+M mute, Ctrl+Shift+U mark as unread / read, Ctrl+Shift+P pin, Ctrl+I contact info, Esc closes the chat, and **Ctrl+/** lists every shortcut (also in the ⋯ menu). Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / PageUp) go to the next or previous chat, Ctrl+F searches in the open chat and Ctrl+Shift+F everywhere, and ↑ in an empty message box edits your last message.
+- **Keyboard:** Ctrl+N new chat, Ctrl+Shift+N new group, Ctrl+E archive, Ctrl+Shift+M mute, Ctrl+Shift+U mark as unread / read, Ctrl+Shift+P pin, Ctrl+I contact info, Esc closes the chat, and **Ctrl+/** lists every shortcut (also in the ⋮ menu and Settings). Ctrl+Tab / Ctrl+Shift+Tab (or Ctrl+PageDown / PageUp) go to the next or previous chat, Ctrl+F searches in the open chat and Ctrl+Shift+F everywhere, and ↑ in an empty message box edits your last message.
 - **Fast scrolling:** click the mouse wheel in a chat and move the mouse up or down (the further, the faster; click again to stop), or hold the wheel and drag.
 - **Selectable text:** drag across a message (Hebrew too), double-click a word (and drag on to add words) or triple-click a paragraph, Shift+click to extend, then Ctrl+C or right-click → *Copy*.
 
 **Your chats**
+- **Laid out like WhatsApp:** a bar on the left switches between **Chats**, **Calls** and **Status** (with a badge for unread chats and missed calls, and a dot for new status updates), with **Starred** and **Archived** below and **Settings** and your **Profile** at the bottom. Each chat has its own **⋮ menu** in its header: contact or group info, select messages, mute, disappearing messages, favourites, close, block, clear and delete.
 - **Drafts:** text you haven't sent stays in its chat, shows in the chat list and is kept when you restart.
-- **Chat list** like WhatsApp Web: pinned chats on top, unread badges, muted and pinned icons, read ticks and a preview of the last message or reaction, *typing…*, an **Archived** folder, the **All / Unread / Groups** filters and search.
-- **New chat:** the pencil button next to ⋯ lists your contacts; search by name or number, or start a **new group**.
+- **Chat list** like WhatsApp Web: pinned chats on top, unread badges (with an **@** when someone mentioned you), muted and pinned icons, read ticks and a preview of the last message or reaction, *typing…*, an **Archived** folder, the **All / Unread / Favourites / Groups** filters and search.
+- **Status updates:** the **Status** tab lists your contacts' updates from the last 24 hours, new ones first. Click one to watch them full screen, one after another: photos, videos and text on its color, with a bar per update, ←/→ or the side arrows to skip, Space to pause and a box to reply (the reply goes to your chat with them). They see that you viewed it, as on the phone. **Post your own** with **+**: a **text** status on a colour you pick, or **photos and videos** with a caption. It goes to the people your status privacy on the phone allows (*My contacts*, *My contacts except…* or *Only share with…*); with a list this app can't apply (close friends), it says so instead of guessing.
+- **Favourites:** right-click a chat → *Add to favourites* (synced with your phone), then the **Favourites** filter shows just those.
+- **New chat:** the pencil button next to ⋮ lists your contacts; search by name or number, or start a **new group**.
 - **Unlimited pins:** right-click a chat → *Pin chat*. Pins made here are kept on this computer, so there is no limit of 3; chats pinned on your phone show as pinned too. Unpinning one of those also unpins it on the phone. Right-click a pinned chat → *Move up* / *Move down* to put your pins in your own order.
-- **Archive and mute:** right-click a chat → *Archive chat* / *Mute notifications* (synced with your phone).
-- **Hidden chats:** right-click a chat → *Hide chat*. It leaves the list, its unread count is not shown anywhere, and it never sends a notification. Hidden chats are only on this computer, so your phone is not affected. To see them, open ⋯ → *Hidden chats*; right-click → *Unhide chat* to bring one back.
+- **Archive and mute:** right-click a chat → *Archive chat* / *Mute notifications* for 8 hours, a week or always (synced with your phone).
+- **Clear and delete chats:** right-click a chat → *Clear chat* (its messages go, starred ones stay if you like) or *Delete chat*, on this computer and your phone.
+- **Reply privately:** right-click someone's message in a group → *Reply privately* opens your chat with them, quoting it.
+- **Hidden chats:** right-click a chat → *Hide chat*. It leaves the list, its unread count is not shown anywhere, and it never sends a notification. Hidden chats are only on this computer, so your phone is not affected. To see them, open ⋮ → *Hidden chats* (or Settings → Chats); right-click → *Unhide chat* to bring one back.
 - **Search** finds chats, contacts you haven't messaged yet and the messages themselves (click a message to jump to it). Type a phone number to start a chat with someone who isn't in your contacts.
-- **Online and last seen:** the chat's header says when someone is *online*, or when they were last seen (if they share it).
-- **Contact and group info:** click the chat's header. It shows the profile picture, *about* text or group description, recent photos, starred messages, the group's members and admins, and settings: mute, **disappearing messages**, archive, **block / unblock**, **add / remove members** (as an admin) and **exit group**.
+- **Online and last seen:** a green dot on someone's picture in the chat list while they're online, and the chat's header says *online* or when they were last seen (if they share it).
+- **Profile pictures:** click one (in the chat list, the info panel or a group's member list) to see it full size, with buttons to message or call. **Profile** (your picture at the bottom left) shows yours: **change it** to a photo from your PC (cropped to a square) or remove it, and **edit your name and about** with the pencils. Group admins can change or remove the **group picture** from the group's info panel.
+- **Contact and group info:** click the chat's header. It shows the profile picture, *about* text or group description, starred messages, the group's members and admins, and settings: mute, favourite, **disappearing messages**, archive, clear chat, **block / unblock**, delete chat, **add / remove members** (as an admin) and **exit group**. **Media, links and docs** opens every photo and video (by month), document and link shared in the chat. Group admins can **rename the group**, **edit its description**, **make or dismiss admins** (right-click a member) and copy the group's **invite link** (right-click it for a new one, so the old link stops working).
+
+**Calls**
+- **Voice and video calls** with people (not groups yet): the phone and camera buttons in the chat's header, in their info panel or on their profile picture. Calls use your default microphone, speakers and webcam.
+- **Incoming calls** ring with a card at the top of the window (and a Windows notification with *Answer* / *Decline* when the window is in the background): decline, answer with voice, or answer with video.
+- **During a call:** a full-window screen with their picture or video and yours in the corner, mute (the ring around it shows your mic level), camera on/off and hang up. Minimize it to a small green bar at the top and keep chatting. Either side can turn the camera on mid-call.
+- Calls show up in the chat (*Voice call · 2:31*, *Missed video call*), and a call answered on your phone stops ringing here.
+- **Calls tab:** your call history, also the calls made or missed on your phone: who, incoming ↙ or outgoing ↗ (red when missed), how long, and when, with a button to call back; several in a row are one line with a count. A badge on the tab counts missed calls. **New call** (the phone with a +) lists your contacts with voice and video buttons.
 
 **Sync and desktop**
-- **Link with a QR code**, like WhatsApp Web (WhatsApp → Linked devices → Link a device). The session is remembered; you only scan once.
+- **Link with a QR code**, like WhatsApp Web (WhatsApp → Linked devices → Link a device), **or with your phone number**: *Log in with phone number instead* shows a code to type on the phone (Link a device → *Link with phone number instead*), for when the scanner won't read the screen. The session is remembered; you only link once.
 - **History sync:** your recent chats and messages come from the phone when you link.
 - **Read receipts** are sent when you open a chat (also for messages that came while your PC was asleep or offline), which opens at an *N unread messages* line when you have a lot to catch up on; read state, pins, mutes and archive status stay in sync with your phone.
 - **Profile pictures** in full quality, fetched as chats scroll into view and cached for two days.
-- **Windows notifications** for new messages, and reactions to yours, while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. You can **mute that chat right from the notification** for 15 minutes, 1 hour, 8 hours, a week or always. Its **Mark as read** button marks the chat read everywhere, your phone included, without opening the app. Choose the **notification sound** in the ⋯ menu: the Windows sound, one of 14 built-in ones or your own `.wav` / `.mp3`. Each chat can also have **its own sound**: right-click it → *Notification sound*, or use the chat's info panel.
-- **Background notifications** (optional, ⋯ menu): closing the window keeps the app in the system tray so notifications keep coming, and it starts in the tray when you sign in to Windows. Click the tray icon to reopen it; right-click it to **mute all notifications** for 30 minutes, 1, 3 or 8 hours or until you unmute them, or to quit.
-- **Media volume:** a slider in the ⋯ menu for voice messages, audio and videos, separate from notification sounds.
+- **Windows notifications** for new messages, and reactions to yours, while the window is in the background (not for muted, archived or hidden chats). Clicking one brings the window back. You can **mute that chat right from the notification** for 15 minutes, 1 hour, 8 hours, a week or always. Its **Mark as read** button marks the chat read everywhere, your phone included, without opening the app. **Settings → Notifications** turns message and reaction notifications on or off, hides the message text (*Show previews*), and picks the **sound**: the Windows sound, one of 14 built-in ones or your own `.wav` / `.mp3`. Each chat can also have **its own sound**: right-click it → *Notification sound*, or use the chat's info panel.
+- **Settings → Privacy:** who sees your last seen and online, profile photo and about, who can add you to groups, read receipts, and your **blocked contacts** (add or unblock them), the same settings as on the phone. It also shows who sees your status (change that on the phone).
+- **Background notifications** (optional, Settings → Notifications): closing the window keeps the app in the system tray so notifications keep coming, and it starts in the tray when you sign in to Windows. Click the tray icon to reopen it; right-click it to **mute all notifications** for 30 minutes, 1, 3 or 8 hours or until you unmute them, or to quit.
+- **Media volume:** a slider in Settings → Chats for voice messages, audio and videos, separate from notification sounds.
 - **Online only while you're here:** contacts see you online while the window is in front, and offline 30 seconds after you switch away, so your phone keeps notifying you as usual.
 - **Old media cleans itself up:** videos and files you opened in the app are kept for 30 days after you last opened them (2 GB at most). Your *Downloads* folder is never touched.
 - **Unread count in the window title**, e.g. *(3) WhatsApp* (muted, archived and hidden chats don't count).
-- **Light, dark or the same as Windows** (⋯ menu), with WhatsApp's colors.
-- **Zoom:** Ctrl + / Ctrl − / Ctrl 0, or *Zoom* in the ⋯ menu, makes everything larger or smaller (60–200%); it's remembered.
+- **Light, dark or the same as Windows** (Settings → Chats), with WhatsApp's colors.
+- **Zoom:** Ctrl + / Ctrl − / Ctrl 0, or *Zoom* in Settings → Chats, makes everything larger or smaller (60–200%); it's remembered.
+- **Enter is send** (Settings → Chats) can be turned off, so Enter adds a line and Ctrl+Enter sends.
 - Only one window runs; starting it again brings the open one to the front.
 
-Not yet: voice/video calls, status updates, channels, and linking by phone number instead of QR.
+Not yet: group calls, channels, and status for close friends or custom lists.
 
 ## Download
 
-Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/11, x64). Nothing to install: run it and scan the QR code from inside WhatsApp on your phone (⋮ or Settings → Linked devices → Link a device). The phone's camera app can't read it.
+Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/11, x64). Nothing to install: run it and scan the QR code from inside WhatsApp on your phone (⋮ or Settings → Linked devices → Link a device). The phone's camera app can't read it; if scanning doesn't work, click *Log in with phone number instead* and type the code it shows on your phone.
 
 ## Building
 
@@ -115,6 +130,8 @@ Get `whatsapp.exe` from the [latest release](../../releases/latest) (Windows 10/
 `build.ps1` needs Rust and the MSVC C++ build tools. `rust-toolchain.toml` pins the MSVC toolchain, because the protocol library's crypto doesn't build with the GNU one. It also downloads two libraries (checksum-checked) into `vendor\` and changes them a little: the protocol library ([whatsapp-rust](https://crates.io/crates/whatsapp-rust) 0.8.0) gets [one small function](patches/whatsapp-rust-pdo.rs), for asking the phone to re-upload favorite stickers whose links have expired, and the GUI library ([egui](https://crates.io/crates/egui) 0.38.0) gets [text boxes](patches/egui-text.rs) where the mouse works in Hebrew and a double-click selects one word.
 
 Other flags: `--open <name>` opens a chat at startup, and `--theme light|dark|system` overrides the theme for one run. `--demo --notify` shows one made-up notification, `--demo --missed` delivers two messages as if they came while the computer was offline, and `--demo --live` sends made-up messages every 0.7 s, for testing; add `--history` to also get older messages arriving above, and `--jump <text>` to jump to a message after a few seconds. `--english` leaves the Hebrew demo chat out (the README screenshots use it).
+
+**UI tests without a window:** with `--demo`, setting `WRS_HEADLESS=<folder>` runs the app with no window at all, driven by `WRS_SCRIPT` (steps like `1:c:300,200;2:t:hello;2.5:k:Enter;3:s:sent;4:q`, i.e. seconds, then click / type / key / save a screenshot / quit; see `Script` in `src/backend.rs`). Screenshots are saved as PNGs in that folder, and what would have reached the PC (links and files opened, the clipboard, notifications, sounds, file dialogs) is written to text files there instead. Settings and chats go to a fresh folder inside it, and the microphone and webcam are never opened.
 
 ## Your data
 
@@ -130,7 +147,7 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `settings.json` | theme, notifications, sounds and volume |
 | `sounds\`, `preset-sounds\` | your own notification sounds, and the built-in ones once used |
 
-**Log out** in the ⋯ menu unlinks this computer from your phone and deletes the session and messages. Removing this computer under *Linked devices* on the phone does the same the next time the app connects.
+**Log out** in the ⋮ menu or Settings unlinks this computer from your phone and deletes the session and messages. Removing this computer under *Linked devices* on the phone does the same the next time the app connects.
 
 ## How it stays small
 
@@ -148,14 +165,18 @@ Everything stays in `%APPDATA%\whatsapp-rs`:
 | `src/kinds.rs` | reads the less common message types: contacts, locations, business messages, invitations and more |
 | `src/store.rs` | local chats, contacts and messages, saved as JSON |
 | `src/app.rs` | the window: QR screen, chat list, conversation, composer, photo viewer |
+| `src/app/panels.rs` | the left bar, Calls, Status, Settings and Profile pages, media of a chat, menu items |
 | `src/links.rs` | finding links in text, fetching link previews |
 | `src/media.rs` | image decoding, thumbnails, download paths |
 | `src/audio.rs` | voice messages: microphone recording, Opus encoding and decoding, playback |
+| `src/call.rs` | call audio: microphone and speakers at 16 kHz, Opus for the call, ring tones |
+| `src/camera.rs` | call video: the webcam and Windows' H.264 encoder and decoder (Media Foundation) |
+| `src/net/calls.rs` | placing, answering and ending calls through the protocol library |
 | `src/sounds.rs` | the built-in notification sounds, synthesized in code |
 | `src/sys.rs` | Windows bits: file picker, notifications, tray icon, start with Windows, single instance |
 | `src/theme.rs` | WhatsApp colors, fonts, egui style |
 | `src/bidi.rs` | right-to-left text layout for egui |
-| `src/backend.rs`, `src/raster.rs` | the winit + softbuffer runner and the CPU rasterizer |
+| `src/backend.rs`, `src/raster.rs` | the winit + softbuffer runner (and a window-less one for UI tests) and the CPU rasterizer |
 | `src/demo.rs` | the `--demo` data |
 
 ## Legal

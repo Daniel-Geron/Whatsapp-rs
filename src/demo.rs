@@ -74,7 +74,7 @@ pub fn store() -> Store {
     r.status = Status::Read;
     c.upsert(r);
     let mut q = mk(false, dana, 600, "Near Mitzpe Ramon. We should go together sometime");
-    q.quote = Some(Quote { id: "DEMO0005".into(), sender: s.me.clone(), text: "Wow, where is that?".into() });
+    q.quote = Some(Quote { id: "DEMO0005".into(), sender: s.me.clone(), text: "Wow, where is that?".into(), ..Default::default() });
     q.starred = true;
     c.upsert(q);
     c.upsert(mk(false, dana, 500, "😍"));
@@ -125,6 +125,10 @@ pub fn store() -> Store {
         ..Default::default()
     });
     c.upsert(poll);
+    // an @mention of you among the unread ones (the chat list shows an @)
+    let mut at_me = mk(false, "972503333333@s.whatsapp.net", 1100, "@972500000000 can you pick up grandma on the way?");
+    at_me.mentions = vec![s.me.clone()];
+    c.upsert(at_me);
     s.chats.insert(g.into(), c);
 
     // Pinned chat with yourself
@@ -258,6 +262,40 @@ pub fn store() -> Store {
     let mut c = Chat { id: ronen.into(), archived: true, ..Default::default() };
     c.upsert(mk(false, ronen, 40 * day, "Thanks for the help!"));
     s.chats.insert(ronen.into(), c);
+
+    // status updates: Dana's photo and text (not seen yet), Noa's, Alex's (seen), and yours
+    let mut st = Chat { id: crate::net::STATUS.into(), ..Default::default() };
+    let mut status = |sid: &str, who: &str, ago: i64, text: &str, bg: u32, seen: bool| {
+        let mut m = mk(who.is_empty(), who, ago, text);
+        m.id = sid.into();
+        m.bg = bg;
+        m.status = if seen || who.is_empty() { Status::Read } else { Status::Delivered };
+        m
+    };
+    let mut hike = status("DEMOST1", dana, 3 * 3600, "Morning hike 🌄", 0, false);
+    hike.kind = Kind::Image;
+    hike.media = Some(Media { thumb: gradient_jpeg(240, 400, [255, 183, 77], [121, 134, 203]), w: 1080, h: 1800, ..Default::default() });
+    st.upsert(hike);
+    st.upsert(status("DEMOST2", dana, 2 * 3600, "Best coffee in town ☕", 0xFF00897B, false));
+    st.upsert(status("DEMOST3", "972505555555@s.whatsapp.net", 5 * 3600, "Exam done!! 🎉🎉", 0xFFD81B60, false));
+    st.upsert(status("DEMOST4", alex, 20 * 3600, "Shipping v2 today 🚀", 0xFF1E88E5, true));
+    st.upsert(status("DEMOST5", "", 6 * 3600, "Building a WhatsApp client in Rust", 0xFF5E35B1, true));
+    s.chats.insert(crate::net::STATUS.into(), st);
+    s.favorites = vec![dana.into(), "120363000000000001@g.us".into()];
+    // a call history for the Calls tab
+    use crate::store::{CallRec, CallResult as R};
+    for (peer, from_me, video, result, secs, ago) in [
+        (dana, false, false, R::Missed, 0, 1800),
+        (dana, false, false, R::Missed, 0, 1500),
+        ("972503333333@s.whatsapp.net", true, false, R::Connected, 754, 3 * 3600),
+        ("15551234567@s.whatsapp.net", false, true, R::Connected, 1932, day + 7200),
+        ("972502222222@s.whatsapp.net", true, false, R::NoAnswer, 0, day + 3600 * 5),
+        ("972503333333@s.whatsapp.net", false, false, R::Declined, 0, 3 * day),
+        ("120363000000000001@g.us", false, true, R::Missed, 0, 4 * day),
+    ] {
+        s.calls.push(CallRec { id: format!("DEMO-CALL-{ago}"), peer: peer.into(), from_me, video, result, secs, ts: now - ago });
+    }
+    s.calls.sort_by_key(|c| c.ts);
     s
 }
 
@@ -306,6 +344,11 @@ from a history sync"),
 }
 
 /// `--demo`: Dana is online, Alex was last seen yesterday evening.
+/// Dana, who the demo's calls are with.
+pub fn dana() -> String {
+    "972501111111@s.whatsapp.net".to_string()
+}
+
 pub fn presence() -> std::collections::HashMap<String, (bool, Option<i64>)> {
     use chrono::{Duration, Local, TimeZone};
     let yesterday = (Local::now() - Duration::days(1)).date_naive().and_hms_opt(21, 40, 0).and_then(|t| Local.from_local_datetime(&t).single()).map(|t| t.timestamp());

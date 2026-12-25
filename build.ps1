@@ -48,7 +48,16 @@ try {
         }
         Set-Content $stamp $want
     }
-    Use-PatchedCrate "whatsapp-rust" "0.8.0" "204a05d308aa7fc32e53ae4f0ffddce5e4c0722d6676eeb76375b066842e1dd6" "whatsapp-rust-pdo.rs" "src\pdo.rs" @()
+    Use-PatchedCrate "whatsapp-rust" "0.8.0" "204a05d308aa7fc32e53ae4f0ffddce5e4c0722d6676eeb76375b066842e1dd6" "whatsapp-rust-pdo.rs" "src\pdo.rs" @(
+        # calls: the app's own Opus codec (see the patch)
+        @("src\voip_control\wacore_backend.rs", "fn with_platform_audio_codec(engine: CallEngine) -> CallEngine {",
+          "fn with_platform_audio_codec(engine: CallEngine) -> CallEngine {`n    #[cfg(not(feature = `"voip-libopus`"))]`n    let engine = crate::pdo::with_app_opus(engine);"),
+        # calls: the relay's DTLS certificate on a P-256 key. rcgen 0.14's default is now P-384,
+        # which rtc-dtls refuses ("Unsupported key_pair"), so no call could connect.
+        @("Cargo.toml", "[dependencies.rtc-dtls]", "[dependencies.rcgen]`nversion = `"0.14.8`"`ndefault-features = false`n`n[dependencies.rtc-dtls]"),
+        @("src\voip\transport\native.rs", "Certificate::generate_self_signed(vec![`"wa-voip`".to_owned()], provider.crypto())",
+          "Certificate::generate_self_signed_with_alg(vec![`"wa-voip`".to_owned()], &rcgen::PKCS_ECDSA_P256_SHA256, provider.crypto())")
+    )
     # text boxes: double-click selects one word, and the mouse works in Hebrew; the app can ask which click of a double/triple-click it is
     Use-PatchedCrate "egui" "0.38.0" "e31ec8afef9124ff0d878187fc02023e61af8823e328bbefd4a4c2b112ca438b" "egui-text.rs" "src\text_selection\text_cursor_state.rs" @(
         @("src\text_selection\text_cursor_state.rs", "fn select_word_at(text: &str, ccursor: CCursor) -> CCursorRange {",

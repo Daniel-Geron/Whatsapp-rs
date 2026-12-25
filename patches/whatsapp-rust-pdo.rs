@@ -28,3 +28,29 @@ impl Client {
         Ok(request_id.into_string())
     }
 }
+
+// whatsapp-rust 0.8 can only speak standard Opus in a call with libopus, a C library that
+// needs CMake to build. whatsapp-rs has a pure-Rust Opus codec; this hands one to each call.
+// `make(true)` is the call's own codec (encodes too), `make(false)` a decoder for one group
+// participant.
+#[cfg(feature = "voip-engine-wacore")]
+pub type AppOpus = fn(bool) -> Option<Box<dyn wacore::voip::ForeignAudioCodec>>;
+#[cfg(feature = "voip-engine-wacore")]
+pub static APP_OPUS: std::sync::OnceLock<AppOpus> = std::sync::OnceLock::new();
+#[cfg(feature = "voip-engine-wacore")]
+struct AppOpusFactory(AppOpus);
+#[cfg(feature = "voip-engine-wacore")]
+impl wacore::voip::ForeignAudioCodecFactory for AppOpusFactory {
+    fn create(&self) -> Option<Box<dyn wacore::voip::ForeignAudioCodec>> {
+        (self.0)(false)
+    }
+}
+#[cfg(feature = "voip-engine-wacore")]
+pub(crate) fn with_app_opus(engine: wacore::voip::CallEngine) -> wacore::voip::CallEngine {
+    let Some(make) = APP_OPUS.get().copied() else { return engine };
+    let engine = engine.with_foreign_audio_codec_factory(Box::new(AppOpusFactory(make)));
+    match make(true) {
+        Some(c) => engine.with_foreign_audio_codec(c),
+        None => engine,
+    }
+}

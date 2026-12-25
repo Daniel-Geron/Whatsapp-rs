@@ -16,7 +16,6 @@ pub mod icon {
     pub const PIN: &str = "\u{E718}";
     pub const COPY: &str = "\u{E8C8}";
     pub const SEARCH: &str = "\u{E721}";
-    pub const MORE: &str = "\u{E712}";
     pub const SEND: &str = "\u{E724}";
     pub const EMOJI: &str = "\u{E76E}";
     pub const BACK: &str = "\u{E72B}";
@@ -40,6 +39,9 @@ pub mod icon {
     pub const PAUSE: &str = "\u{E769}";
     pub const STAR: &str = "\u{E734}";
     pub const STAR_FILL: &str = "\u{E735}";
+    pub const HEART: &str = "\u{EB51}";
+    pub const HEART_FILL: &str = "\u{EB52}";
+    pub const CLEAR: &str = "\u{E894}";
     pub const FORWARD: &str = "\u{E72A}";
     pub const BLOCK: &str = "\u{E8F8}";
     pub const EXIT: &str = "\u{E7E8}";
@@ -48,6 +50,9 @@ pub mod icon {
     pub const ADD_PERSON: &str = "\u{E8FA}";
     pub const POLL: &str = "\u{E9D2}";
     pub const RETRY: &str = "\u{E72C}";
+    pub const PHONE: &str = "\u{E717}";
+    pub const HANGUP: &str = "\u{E778}";
+    pub const LOCK: &str = "\u{E72E}";
 }
 
 #[derive(Clone, Copy)]

@@ -123,6 +123,11 @@ impl Video {
         self.started.is_none()
     }
 
+    /// It played to the end (and doesn't loop).
+    pub fn ended(&self) -> bool {
+        self.ended
+    }
+
     pub fn toggle(&mut self) {
         if self.ended {
             self.seek(0.0);

@@ -5,7 +5,7 @@
 //! its own SQLite file, and this module keeps what the UI shows in `chats.json`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Most messages kept per chat (newest win). Keeps the file and memory small.
@@ -56,6 +56,9 @@ pub struct Quote {
     pub sender: String,
     #[serde(default)]
     pub text: String,
+    /// The group the quoted message is in, for a private reply to a group message.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chat: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -149,6 +152,9 @@ pub struct Msg {
     /// People @mentioned in the text (their JIDs; the text has "@" + the JID's number).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentions: Vec<String>,
+    /// A text status's background color (ARGB); 0 = none.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub bg: u32,
 }
 
 /// A box in a message: a contact, a place, an invitation, or just buttons (see `kinds.rs`).
@@ -335,6 +341,10 @@ pub struct Chat {
     /// Messages deleted for me: history sync must not bring them back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted: Vec<String>,
+    /// The chat was cleared or deleted up to this time (unix secs): older messages that
+    /// history sync brings again are left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cleared: i64,
     /// The latest reaction, shown in the chat list until a newer message comes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reaction: Option<Reacted>,
@@ -416,6 +426,29 @@ impl Chat {
         }
     }
 
+    /// "Clear chat": every message up to `upto` goes (starred ones too unless `keep_starred`);
+    /// the chat stays in the list.
+    pub fn clear(&mut self, upto: i64, keep_starred: bool) {
+        self.cleared = self.cleared.max(upto);
+        self.messages.retain(|m| m.ts > upto || (keep_starred && m.starred));
+        self.pins.clear();
+        self.reaction = None;
+        self.unread = 0;
+        self.marked_unread = false;
+    }
+
+    /// "Delete chat": the messages go and the chat leaves the list until a new one comes.
+    pub fn delete(&mut self, upto: i64) {
+        self.clear(upto, false);
+        if self.messages.is_empty() {
+            self.last_ts = 0;
+            self.pinned = 0;
+            self.local_pin = 0;
+            self.pin_order = 0;
+            self.archived = false;
+        }
+    }
+
     pub fn upsert(&mut self, m: Msg) -> bool {
         if self.deleted.contains(&m.id) {
             return false;
@@ -456,6 +489,9 @@ impl Chat {
                 old.text = text;
             }
             old.revoked |= revoked;
+            return false;
+        }
+        if m.ts <= self.cleared {
             return false;
         }
         let pos = self.messages.partition_point(|x| x.ts <= m.ts);
@@ -506,8 +542,64 @@ pub struct Store {
     pub drafts: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub draft_mentions: HashMap<String, Vec<(String, String)>>,
+    /// Favourite chats, in the phone's order (synced with it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<String>,
+    /// Call history, newest last: calls made or missed here, and the phone's (synced).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<CallRec>,
+    /// The Calls tab was last looked at then (missed calls after it are counted on its button).
+    #[serde(default)]
+    pub calls_seen: i64,
     #[serde(skip)]
     pub dirty: bool,
+}
+
+/// One call in the history (the Calls tab).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct CallRec {
+    /// The call's id (empty when not known).
+    #[serde(default)]
+    pub id: String,
+    /// Who the call was with: a person, or the group.
+    pub peer: String,
+    pub from_me: bool,
+    #[serde(default)]
+    pub video: bool,
+    pub result: CallResult,
+    /// Seconds talked, for calls that connected.
+    #[serde(default)]
+    pub secs: i64,
+    pub ts: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CallResult {
+    #[default]
+    Connected,
+    Missed,
+    Declined,
+    /// You called and nobody answered (or you hung up while it rang).
+    NoAnswer,
+    Failed,
+    /// Answered on another device.
+    Elsewhere,
+}
+
+impl CallRec {
+    /// What the Calls tab says under the name.
+    pub fn label(&self) -> String {
+        let kind = if self.video { "video" } else { "voice" };
+        match self.result {
+            CallResult::Missed => format!("Missed {kind} call"),
+            CallResult::Declined if !self.from_me => "Declined".to_string(),
+            CallResult::Elsewhere => "Answered on another device".to_string(),
+            CallResult::Connected if self.secs > 0 => format!("{} · {}", if self.from_me { "Outgoing" } else { "Incoming" }, crate::kinds::length(self.secs)),
+            _ if self.from_me => "Outgoing".to_string(),
+            _ => "Incoming".to_string(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -600,6 +692,32 @@ impl Store {
         let _ = std::fs::remove_file(path());
     }
 
+    /// Adds a call to the history; one with the same id replaces the older record
+    /// (the phone's copy and ours of the same call). Keeps the newest 500.
+    pub fn add_call(&mut self, rec: CallRec) {
+        let peer = self.canon(&rec.peer);
+        if peer.is_empty() || self.is_me(&peer) {
+            return;
+        }
+        let rec = CallRec { peer, ..rec };
+        if let Some(old) = self.calls.iter_mut().find(|c| !rec.id.is_empty() && c.id == rec.id) {
+            // ours knows how long it lasted; the phone's may not
+            let secs = if rec.secs == 0 { old.secs } else { rec.secs };
+            *old = CallRec { secs, ..rec };
+        } else {
+            self.calls.push(rec);
+        }
+        self.calls.sort_by_key(|c| c.ts);
+        let extra = self.calls.len().saturating_sub(500);
+        self.calls.drain(..extra);
+        self.dirty = true;
+    }
+
+    /// Missed calls since the Calls tab was last opened.
+    pub fn missed_calls(&self) -> usize {
+        self.calls.iter().filter(|c| c.result == CallResult::Missed && c.ts > self.calls_seen).count()
+    }
+
     /// Canonical id for a JID string: phone number JID when the LID is known.
     pub fn canon(&self, jid: &str) -> String {
         if jid.ends_with("@lid") {
@@ -629,7 +747,15 @@ impl Store {
                     chat.name = old.name;
                 }
                 chat.last_ts = chat.last_ts.max(old.last_ts);
+                chat.cleared = chat.cleared.max(old.cleared);
             }
+            for f in &mut self.favorites {
+                if f == lid {
+                    *f = pn.to_string();
+                }
+            }
+            let mut seen = HashSet::new();
+            self.favorites.retain(|f| seen.insert(f.clone()));
             // the same person under their number: message senders and reactions, so a
             // reaction changed later replaces theirs instead of showing twice
             for c in self.chats.values_mut() {
@@ -730,6 +856,14 @@ impl Store {
         });
         v.into_iter().map(|c| c.id.clone()).collect()
     }
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// "+972 50-123-4567"-ish from a JID; LIDs (hidden numbers) get a neutral label.
@@ -881,5 +1015,63 @@ mod tests {
         assert!(!s.chats.contains_key("123@lid"));
         assert_eq!(s.chats["972500000000@s.whatsapp.net"].messages.len(), 2);
         assert_eq!(s.canon("123@lid"), "972500000000@s.whatsapp.net");
+    }
+
+    #[test]
+    fn cleared_chats_keep_old_messages_out() {
+        let mut c = Chat::default();
+        c.upsert(msg("a", 10));
+        let mut b = msg("b", 20);
+        b.starred = true;
+        c.upsert(b);
+        c.upsert(msg("c", 30));
+        c.unread = 2;
+        c.clear(30, true);
+        assert_eq!(c.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(c.unread, 0);
+        // history sync brings them again: still gone; newer ones come in
+        assert!(!c.upsert(msg("a", 10)));
+        assert!(!c.upsert(msg("c", 30)));
+        assert!(c.upsert(msg("d", 31)));
+        c.last_ts = 31;
+        c.delete(31);
+        assert!(c.messages.is_empty());
+        assert_eq!(c.last_ts, 0);
+        assert!(c.upsert(msg("e", 40)));
+    }
+
+    #[test]
+    fn favorites_follow_a_learned_number() {
+        let mut s = Store::default();
+        s.favorites = vec!["1@lid".into(), "972@s.whatsapp.net".into(), "g@g.us".into()];
+        s.learn_lid("1@lid", "972@s.whatsapp.net");
+        assert_eq!(s.favorites, ["972@s.whatsapp.net", "g@g.us"]);
+    }
+
+    #[test]
+    fn call_history_merges_the_phones_copy_and_counts_missed() {
+        let mut s = Store::default();
+        s.me = "5@s.whatsapp.net".into();
+        s.learn_lid("1@lid", "972@s.whatsapp.net");
+        let rec = |id: &str, peer: &str, result, secs, ts| CallRec { id: id.into(), peer: peer.into(), from_me: false, video: false, result, secs, ts };
+        // ours knows it lasted 90 s; the phone's copy of the same call doesn't
+        s.add_call(rec("c1", "1@lid", CallResult::Connected, 90, 100));
+        s.add_call(rec("c1", "972@s.whatsapp.net", CallResult::Connected, 0, 100));
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.calls[0].peer, "972@s.whatsapp.net");
+        assert_eq!(s.calls[0].secs, 90);
+        assert_eq!(s.calls[0].label(), "Incoming · 1:30");
+        // yourself and empty peers are skipped; the list stays in time order
+        s.add_call(rec("c2", "5@s.whatsapp.net", CallResult::Missed, 0, 50));
+        s.add_call(rec("c3", "", CallResult::Missed, 0, 50));
+        s.add_call(rec("c4", "8@s.whatsapp.net", CallResult::Missed, 0, 40));
+        s.add_call(rec("", "8@s.whatsapp.net", CallResult::Missed, 0, 200));
+        assert_eq!(s.calls.iter().map(|c| c.ts).collect::<Vec<_>>(), [40, 100, 200]);
+        assert_eq!(s.missed_calls(), 2);
+        s.calls_seen = 150;
+        assert_eq!(s.missed_calls(), 1);
+        assert_eq!(s.calls[2].label(), "Missed voice call");
+        let out = CallRec { from_me: true, result: CallResult::NoAnswer, video: true, ..rec("x", "8@s.whatsapp.net", CallResult::Connected, 0, 1) };
+        assert_eq!(out.label(), "Outgoing");
     }
 }

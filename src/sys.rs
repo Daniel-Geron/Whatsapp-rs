@@ -12,6 +12,49 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SetForegroundWindo
 pub const TITLE: &str = "WhatsApp-rs";
 const AUMID: &str = "whatsapp-rs.Messages";
 
+/// Set by `--demo` with `WRS_HEADLESS=<folder>`: automated UI tests without a window. Nothing
+/// may then reach the PC (dialogs, sounds, notifications, the browser, the microphone); what
+/// would have is written to files in that folder instead, for the test to check.
+static TEST_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The window-less test mode is on.
+pub fn headless() -> bool {
+    TEST_DIR.get().is_some()
+}
+
+/// Turns the window-less test mode on: settings, chats and caches go to a fresh folder inside
+/// `dir`, so the real ones are never read or changed. Call first thing, before other threads.
+pub fn start_headless(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    for sub in ["appdata", "local", "home"] {
+        let _ = std::fs::remove_dir_all(dir.join(sub));
+        let _ = std::fs::create_dir_all(dir.join(sub));
+    }
+    for f in ["opened.txt", "copied.txt", "notified.txt", "sounds.txt"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    // SAFETY: called at the start of main, before any other thread exists
+    unsafe {
+        std::env::set_var("APPDATA", dir.join("appdata"));
+        std::env::set_var("LOCALAPPDATA", dir.join("local"));
+        std::env::set_var("USERPROFILE", dir.join("home"));
+        std::env::set_var("WRS_MUTE", "1");
+        std::env::set_var("WRS_TEST_AUDIO", "1");
+        std::env::set_var("WRS_TEST_CAMERA", "1");
+    }
+    let _ = TEST_DIR.set(dir.to_path_buf());
+}
+
+/// In the test mode: adds a line to `<folder>/<file>` and says so (the caller then does nothing).
+pub fn test_note(file: &str, line: &str) -> bool {
+    let Some(dir) = TEST_DIR.get() else { return false };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(file)) {
+        let _ = writeln!(f, "{line}");
+    }
+    true
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -50,12 +93,32 @@ pub fn pick_files(owner: usize) -> Vec<std::path::PathBuf> {
     )
 }
 
+/// Picks photos and videos to send.
+pub fn pick_media(owner: usize) -> Vec<std::path::PathBuf> {
+    open_dialog(
+        owner,
+        "Send photos and videos",
+        "Photos and videos\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.mp4;*.mov;*.m4v;*.webm;*.3gp;*.mkv\0All files\0*.*\0\0",
+        true,
+    )
+}
+
+/// Picks one picture (for a profile or group photo).
+pub fn pick_photo(owner: usize) -> Option<std::path::PathBuf> {
+    open_dialog(owner, "Choose a photo", "Photos\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0All files\0*.*\0\0", false).into_iter().next()
+}
+
 /// Picks one sound file for notifications.
 pub fn pick_sound(owner: usize) -> Option<std::path::PathBuf> {
     open_dialog(owner, "Notification sound", "Sounds\0*.wav;*.mp3;*.wma;*.m4a\0All files\0*.*\0\0", false).into_iter().next()
 }
 
 fn open_dialog(owner: usize, title: &str, filter: &str, multi: bool) -> Vec<std::path::PathBuf> {
+    if headless() {
+        // the files a test "picks": `WRS_PICK=a.jpg|b.mp4`
+        test_note("opened.txt", &format!("dialog: {title}"));
+        return std::env::var("WRS_PICK").unwrap_or_default().split('|').filter(|p| !p.is_empty()).map(Into::into).collect();
+    }
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut buf = vec![0u16; 32768];
     let filter: Vec<u16> = filter.encode_utf16().collect();
@@ -89,6 +152,9 @@ fn open_dialog(owner: usize, title: &str, filter: &str, multi: bool) -> Vec<std:
 pub fn play_sound(path: &std::path::Path) {
     use windows_sys::Win32::Media::Multimedia::mciSendStringW;
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if test_note("sounds.txt", &path.display().to_string()) {
+        return;
+    }
     let alias = format!("wsnd{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let path = path.display().to_string().replace('"', "");
     std::thread::spawn(move || {
@@ -103,6 +169,9 @@ pub fn play_sound(path: &std::path::Path) {
 /// Plays the Windows notification sound (for the "Play" button when no custom sound is set).
 pub fn play_default_sound() {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
+    if test_note("sounds.txt", "default") {
+        return;
+    }
     let name = wide("Notification.Default");
     unsafe {
         PlaySoundW(name.as_ptr(), std::ptr::null_mut(), SND_ALIAS | SND_ASYNC);
@@ -128,6 +197,9 @@ fn set(key: &str, name: Option<&str>, value: &str) {
 /// Registers the notification identity (name + icon) and the `whatsapprs:` link that brings
 /// the window back when a notification is clicked.
 pub fn register_notifications() {
+    if headless() {
+        return;
+    }
     // Windows caches toast icons by path, so a redesigned icon gets a new file name.
     let dir = crate::store::data_dir();
     let _ = std::fs::remove_file(dir.join("icon.png"));
@@ -207,6 +279,9 @@ fn toast_xml(title: &str, body: &str, sound: bool) -> String {
 /// Shows a message notification, with a list to mute the chat for a while and a button to
 /// mark it read. There is one per chat: a newer one replaces the older one.
 pub fn notify(title: &str, body: &str, chat: &str, sound: bool) {
+    if test_note("notified.txt", &format!("{title}: {body}")) {
+        return;
+    }
     let x = toast_xml(title, body, sound);
     let r: windows::core::Result<()> = (|| {
         let doc = XmlDocument::new()?;
@@ -236,6 +311,63 @@ pub fn notify(title: &str, body: &str, chat: &str, sound: bool) {
     })();
     if let Err(e) = r {
         log::warn!("notification: {e}");
+    }
+}
+
+/// Calls answered (true) or declined in their notification, by call id; taken like the mutes.
+pub static TOAST_CALLS: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// A call ringing: a notification that stays up, with Answer and Decline. Silent (the app
+/// plays the ringtone itself).
+pub fn notify_call(title: &str, body: &str, id: &str) {
+    if test_note("notified.txt", &format!("call {title}: {body}")) {
+        return;
+    }
+    let mut x = String::new();
+    x += r#"<toast scenario="incomingCall" activationType="protocol" launch="whatsapprs:open">"#;
+    x += r#"<visual><binding template="ToastGeneric">"#;
+    x += &format!("<text>{}</text><text>{}</text>", esc(title), esc(body));
+    x += "</binding></visual><actions>";
+    x += r#"<action content="Decline" arguments="decline" activationType="foreground"/>"#;
+    x += r#"<action content="Answer" arguments="accept" activationType="foreground"/>"#;
+    x += r#"</actions><audio silent="true"/></toast>"#;
+    let r: windows::core::Result<()> = (|| {
+        let doc = XmlDocument::new()?;
+        doc.LoadXml(&HSTRING::from(x))?;
+        let toast = ToastNotification::CreateToastNotification(&doc)?;
+        let call = id.to_string();
+        toast.Activated(&TypedEventHandler::new(move |_, args| {
+            let answer = if clicked(&args, "accept") {
+                Some(true)
+            } else if clicked(&args, "decline") {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(a) = answer {
+                TOAST_CALLS.lock().unwrap().push((call.clone(), a));
+                if let Some(wake) = TOAST_WAKE.get() {
+                    wake();
+                }
+            }
+            Ok(())
+        }))?;
+        toast.SetTag(&HSTRING::from("call"))?;
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))?.Show(&toast)?;
+        TOASTS.lock().unwrap().insert("call".to_string(), toast);
+        Ok(())
+    })();
+    if let Err(e) = r {
+        log::warn!("call notification: {e}");
+    }
+}
+
+/// Takes the ringing call's notification away (answered, declined or over).
+pub fn hide_call_notification() {
+    if let Some(t) = TOASTS.lock().unwrap().remove("call") {
+        if let Ok(n) = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)) {
+            let _ = n.Hide(&t);
+        }
     }
 }
 
@@ -332,6 +464,9 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Starts the app hidden (`--background`) when you sign in to Windows, or stops doing so.
 pub fn set_autostart(on: bool) {
+    if headless() {
+        return;
+    }
     use windows_sys::Win32::System::Registry::RegDeleteKeyValueW;
     if on {
         if let Ok(exe) = std::env::current_exe() {
@@ -434,6 +569,9 @@ fn fill_tip(d: &mut windows_sys::Win32::UI::Shell::NOTIFYICONDATAW) {
 /// Shows or removes the notification-area icon. Clicking it opens the window; right-click
 /// offers Open, muting all notifications for a while, and Quit. It runs its own little window and message loop on a thread.
 pub fn tray(on: bool, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    if headless() {
+        return;
+    }
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     *TRAY_WAKE.lock().unwrap() = Some(wake);

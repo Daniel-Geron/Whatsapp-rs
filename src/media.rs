@@ -103,6 +103,9 @@ pub fn mark_from_internet(path: &std::path::Path) {
 /// Opens a file, except one that could run code: that one is shown selected in its folder
 /// instead, so a received "photo.jpg.exe" can't run from one click. True if it was opened.
 pub fn open_file(path: &std::path::Path) -> bool {
+    if crate::sys::test_note("opened.txt", &path.display().to_string()) {
+        return !is_risky(path);
+    }
     if is_risky(path) {
         use std::os::windows::process::CommandExt;
         let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
@@ -586,4 +589,17 @@ mod tests {
         }
         println!("{n} animated stickers, {frames} frames, {:?}", t.elapsed());
     }
+}
+
+/// A picture made square (the middle of it) and `side` pixels big, as a JPEG: what WhatsApp
+/// takes for profile and group photos.
+pub fn square_jpeg(bytes: &[u8], side: u32) -> Result<Vec<u8>, String> {
+    let img = image::load_from_memory(bytes).map_err(|_| "That file isn't a picture WhatsApp-rs can read.".to_string())?;
+    let (w, h) = (img.width(), img.height());
+    let k = w.min(h);
+    let sq = img.crop_imm((w - k) / 2, (h - k) / 2, k, k);
+    let out = if k > side { sq.resize_exact(side, side, image::imageops::FilterType::Lanczos3) } else { sq };
+    let mut jpeg = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&out.to_rgb8()).map_err(|e| e.to_string())?;
+    Ok(jpeg)
 }
