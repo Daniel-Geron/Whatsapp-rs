@@ -6083,16 +6083,9 @@ impl App {
                 let rr = Rect::from_center_size(pos2(screen.center().x, bottom - 22.0), vec2(col_w, 44.0));
                 p.rect_filled(rr, 22.0, if pal.dark { theme::hex(0x2a3942) } else { Color32::WHITE });
                 let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rr.shrink2(vec2(18.0, 6.0))));
-                let te = c.add(
-                    egui::TextEdit::singleline(&mut reply)
-                        .id(Id::new("story-reply"))
-                        .hint_text("Type a reply…")
-                        .frame(egui::Frame::NONE)
-                        .font(font(15.0))
-                        .desired_width(f32::INFINITY)
-                        .margin(vec2(0.0, 6.0))
-                        .text_color(pal.text),
-                );
+                let (te, _) = bidi::text_edit(&mut c, &mut reply, font(15.0), false, "story-reply", |t| {
+                    t.hint_text("Type a reply…").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6))).desired_width(f32::INFINITY)
+                });
                 if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !reply.trim().is_empty() {
                     send = Some(reply.trim().to_string());
                 }
@@ -7254,6 +7247,15 @@ impl App {
             let col = theme::name_color(&m.sender, pal.dark);
             bidi::galley(&p, n, bold(13.0), col, inner_max, 1)
         });
+        // "Forwarded" (or "Forwarded many times") above the message, as on the phone
+        let fwd_g = (m.forwarded && !m.revoked && m.kind != Kind::System).then(|| {
+            let many = m.forwarded_many();
+            let mut job = egui::text::LayoutJob::default();
+            let fmt = egui::TextFormat { font_id: font(12.5), color: meta_col, italics: true, ..Default::default() };
+            job.append(if many { "Forwarded many times" } else { "Forwarded" }, 0.0, fmt);
+            (p.layout_job(job), many)
+        });
+        let fwd_icon_w = |many: bool| if many { 19.0 } else { 14.0 };
         let quote = m.quote.as_ref().map(|q| {
             let qname = if q.sender.is_empty() || self.store.is_me(&self.store.canon(&q.sender)) {
                 if m.from_me && q.sender.is_empty() { "You".to_string() } else if q.sender.is_empty() { self.store.chat_name(&self.store.chats[chat]) } else { "You".to_string() }
@@ -7374,6 +7376,10 @@ impl App {
             content_w = content_w.max(g.size().x);
             h += g.size().y + 2.0;
         }
+        if let Some((g, many)) = &fwd_g {
+            content_w = content_w.max(fwd_icon_w(*many) + 4.0 + g.size().x);
+            h += g.size().y + 2.0;
+        }
         if let Some((_, ng, tg, _, _)) = &quote {
             content_w = content_w.max(ng.size().x.max(tg.size().x) + 20.0).max(160.0f32.min(inner_max));
             h += ng.size().y + tg.size().y + 12.0 + 4.0;
@@ -7410,7 +7416,7 @@ impl App {
                 h += c.h + 6.0;
             }
         }
-        let sticker_bare = m.kind == Kind::Sticker && quote.is_none() && name_g.is_none();
+        let sticker_bare = m.kind == Kind::Sticker && quote.is_none() && name_g.is_none() && fwd_g.is_none();
         if !meta_inline {
             if media.is_some() && body_g.is_none() && is_visual && cards.is_empty() {
                 // time sits on top of the picture
@@ -7432,7 +7438,7 @@ impl App {
         let b = Rect::from_min_size(pos2(x, row.top()), size);
         let resp = ui.interact(b, Id::new(("bubble", chat, &m.id)), Sense::click());
         // a picture fills the top of the bubble (the hover ⌄ gets a dark backdrop there)
-        let mut pic_top = (is_visual && media.is_some() && name_g.is_none() && quote.is_none()) || sticker_bare;
+        let mut pic_top = (is_visual && media.is_some() && name_g.is_none() && fwd_g.is_none() && quote.is_none()) || sticker_bare;
         if m.kind == Kind::Sticker && ui.is_rect_visible(b) {
             if let Some(md) = &media {
                 if let Some(t) = self.sticker_anim(ui.ctx(), &format!("{chat}/{}", m.id), &md.hash, resp.hovered()) {
@@ -7480,6 +7486,12 @@ impl App {
         if let Some(g) = name_g {
             let gh = g.size().y;
             put(p, g, left, y, text_col);
+            y += gh + 2.0;
+        }
+        if let Some((g, many)) = fwd_g {
+            let gh = g.size().y;
+            panels::forward_arrow(p, left, y + gh / 2.0, many, meta_col);
+            p.galley(pos2(left + fwd_icon_w(many) + 4.0, y), g, meta_col);
             y += gh + 2.0;
         }
         if let Some((qid, ng, tg, col, group)) = quote {
@@ -9343,8 +9355,8 @@ impl App {
         p.galley(pos2(bidi::draw_x(&g, x, right), r.top() + 25.0), g, pal.dim);
     }
 
-    /// What forwarding these messages sends: (encoded message or empty, text) each.
-    fn forward_payload(&self, msgs: &[(String, String)]) -> Vec<(Vec<u8>, String)> {
+    /// What forwarding these messages sends: (encoded message or empty, text, forwarding count) each.
+    fn forward_payload(&self, msgs: &[(String, String)]) -> Vec<(Vec<u8>, String, u32)> {
         msgs.iter()
             .filter_map(|(c, id)| {
                 let ch = self.store.chats.get(c)?;
@@ -9356,7 +9368,7 @@ impl App {
                 if proto.is_empty() && m.text.is_empty() && !(self.demo && m.media.is_some()) {
                     return None;
                 }
-                Some((proto, m.text.clone()))
+                Some((proto, m.text.clone(), m.forward_score()))
             })
             .collect()
     }
@@ -9390,7 +9402,8 @@ impl App {
                     .filter_map(|(c, id)| {
                         let ch = self.store.chats.get(c)?;
                         let m = &ch.messages[ch.find(id)?];
-                        Some(Msg { kind: m.kind, text: m.text.clone(), media: m.media.clone(), link: m.link.clone(), cards: m.cards.clone(), text_in_card: m.text_in_card, raw: m.raw.clone(), forwarded: true, ..Default::default() })
+                        let score = m.forward_score();
+                        Some(Msg { kind: m.kind, text: m.text.clone(), media: m.media.clone(), link: m.link.clone(), cards: m.cards.clone(), text_in_card: m.text_in_card, raw: m.raw.clone(), forwarded: score > 0, fwd_score: score, ..Default::default() })
                     })
                     .collect();
                 if !note.is_empty() {
@@ -10797,7 +10810,7 @@ impl crate::backend::App for App {
         }
         // a status showing gets the keys: nothing behind it keeps focus or sees Esc
         if let Some(st) = self.story.as_mut() {
-            let reply = Id::new("story-reply");
+            let reply = Id::new(("bidi_edit", "story-reply"));
             ctx.memory_mut(|m| {
                 if let Some(f) = m.focused().filter(|f| *f != reply) {
                     m.surrender_focus(f);

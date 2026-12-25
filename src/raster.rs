@@ -480,4 +480,34 @@ mod tests {
         }
         assert!(bad.is_empty(), "{} of 400 quads sampled outside their cell, e.g. at {:?}", bad.len(), bad.first());
     }
+
+    /// Every whole pixel of a rounded box is filled, wherever it is: its corners are made of thin
+    /// triangles, and rounding errors left holes between those.
+    #[test]
+    fn round_corners_have_no_holes() {
+        let mut tex = Textures::default();
+        tex.set(TextureId::Managed(0), &ImageDelta::full(egui::ColorImage::new([1, 1], vec![Color32::WHITE]), Default::default()));
+        let (w, h) = (1600, 1000);
+        let mut holes = vec![];
+        for k in 0..60 {
+            let r = Rect::from_min_size(pos2(24.0 + (k * 19) as f32, 13.0 + (k * 14) as f32), egui::vec2(60.0 + (k * 5) as f32, 48.0));
+            let radius = [4.0, 8.0, 12.0, 16.0, 20.0, 24.0][k % 6];
+            let mut t = Tessellator::new(1.0, TessellationOptions::default(), [1, 1], vec![]);
+            let prims = t.tessellate_shapes(vec![ClippedShape { clip_rect: Rect::EVERYTHING, shape: Shape::rect_filled(r, radius, Color32::WHITE), transform_after_tessellation: Default::default() }]);
+            let mut buf = vec![0u32; w * h];
+            paint(&mut Target { buf: &mut buf, w, h }, &tex, &prims, 1.0);
+            for y in r.top() as usize..r.bottom() as usize {
+                for x in r.left() as usize..(r.right() as usize).min(w) {
+                    // how far the pixel's middle is inside of the box
+                    let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                    let c = pos2(p.x.clamp(r.left() + radius, r.right() - radius), p.y.clamp(r.top() + radius, r.bottom() - radius));
+                    let straight = p.x == c.x || p.y == c.y;
+                    if radius - p.distance(c) > if straight { 0.49 } else { 0.8 } && buf[y * w + x] != 0xffffff {
+                        holes.push((k, x, y));
+                    }
+                }
+            }
+        }
+        assert!(holes.is_empty(), "{} holes, the first at {:?}", holes.len(), holes[0]);
+    }
 }

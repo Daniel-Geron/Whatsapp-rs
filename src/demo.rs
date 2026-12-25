@@ -146,6 +146,12 @@ pub fn store() -> Store {
     c.upsert(mk(false, "15551234567@s.whatsapp.net", 3 * 3600, "Release build is 9 MB and idles at ~30 MB RAM"));
     c.upsert(mk(true, "", 3 * 3600 - 100, "Nice, no Electron 😎"));
     c.upsert(mk(false, "972505555555@s.whatsapp.net", 3 * 3600 - 50, "Can we ship it on Friday?"));
+    let mut fw = mk(false, "972505555555@s.whatsapp.net", 3 * 3600 - 49, "Reminder: the office is closed on Friday for the holiday");
+    (fw.forwarded, fw.fwd_score) = (true, 1);
+    c.upsert(fw);
+    let mut fw = mk(false, "15551234567@s.whatsapp.net", 3 * 3600 - 48, "🍕 Free pizza in the lobby at 13:00, tell everyone!");
+    (fw.forwarded, fw.fwd_score) = (true, 7);
+    c.upsert(fw);
     // media that plays in the app (the files come from the media cache; see media::cache_file)
     let mut v = mk(false, "15551234567@s.whatsapp.net", 3 * 3600 - 45, "Demo of the release build");
     v.id = "DEMOVIDEO".into();

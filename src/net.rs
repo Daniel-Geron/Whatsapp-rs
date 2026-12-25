@@ -947,27 +947,26 @@ impl Conn {
         });
     }
 
-    /// Forwards messages: `msgs` are (encoded message or empty, text), `targets` are chats
-    /// with their disappearing-message timer, and `note` (if any) follows as a message of
-    /// our own. Shows each copy in the target chat right away.
-    pub fn forward(&self, targets: Vec<(String, u32)>, msgs: Vec<(Vec<u8>, String)>, note: String) {
+    /// Forwards messages: `msgs` are (encoded message or empty, text, forwarding count; see
+    /// `Msg::forward_score`), `targets` are chats with their disappearing-message timer, and
+    /// `note` (if any) follows as a message of our own. Shows each copy in the target chat
+    /// right away.
+    pub fn forward(&self, targets: Vec<(String, u32)>, msgs: Vec<(Vec<u8>, String, u32)>, note: String) {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         self.rt.spawn(async move {
             for (chat, ephemeral) in targets {
-                for (proto, text) in &msgs {
+                for (proto, text, score) in &msgs {
                     let mut m = if proto.is_empty() {
-                        let mut ctx = wa::ContextInfo::default();
-                        ctx.is_forwarded = Some(true);
-                        wa::Message::text_with_context(text.clone(), ctx)
+                        wa::Message::text(text.clone())
                     } else {
                         match wa::Message::decode_from_slice(proto) {
                             Ok(m) => m,
                             Err(_) => continue,
                         }
                     };
-                    mark_forwarded(&mut m);
+                    mark_forwarded(&mut m, *score);
                     let id = client.generate_message_id().to_string();
                     if let Some(Item::New(mut local)) = convert(&m, id.clone(), true, String::new(), String::new(), now()) {
                         local.status = Status::Pending;
@@ -1543,14 +1542,20 @@ async fn load_info(client: &Client, chat: &str) -> Vec<Net> {
     out
 }
 
-/// Sets "forwarded" on the message's context (and drops the quote it replied to).
-fn mark_forwarded(m: &mut wa::Message) {
+/// Readies a copy to forward: drops the quote it replied to, and marks it "forwarded" with
+/// the forwarding count `score` (0: your own message, which isn't marked).
+fn mark_forwarded(m: &mut wa::Message, score: u32) {
     macro_rules! fwd {
         ($($f:ident),*) => {
             $(if let Some(x) = m.$f.as_option_mut() {
                 let c = x.context_info.get_or_insert_default();
-                c.is_forwarded = Some(true);
-                c.forwarding_score = Some(c.forwarding_score.unwrap_or(0) + 1);
+                if score > 0 {
+                    c.is_forwarded = Some(true);
+                    c.forwarding_score = Some(score.max(c.forwarding_score.unwrap_or(0) + 1));
+                } else {
+                    c.is_forwarded = None;
+                    c.forwarding_score = None;
+                }
                 c.quoted_message = Default::default();
                 c.stanza_id = None;
                 c.participant = None;
@@ -2045,9 +2050,11 @@ pub fn option_hash(name: &str) -> [u8; 32] {
     whatsapp_rust::wacore::poll::compute_option_hash(name)
 }
 
-fn ctx_quote(ctx: Option<&wa::ContextInfo>) -> (Option<Quote>, bool) {
-    let Some(c) = ctx else { return (None, false) };
+/// A message's quote, and whether it was forwarded (with how many times).
+fn ctx_quote(ctx: Option<&wa::ContextInfo>) -> (Option<Quote>, bool, u32) {
+    let Some(c) = ctx else { return (None, false, 0) };
     let forwarded = c.is_forwarded.unwrap_or(false);
+    let score = if forwarded { c.forwarding_score.unwrap_or(1).max(1) } else { 0 };
     let quote = c.stanza_id.as_ref().map(|id| {
         let text = c
             .quoted_message
@@ -2064,7 +2071,7 @@ fn ctx_quote(ctx: Option<&wa::ContextInfo>) -> (Option<Quote>, bool) {
         let chat = c.remote_jid.clone().filter(|j| j.ends_with("@g.us") || j == STATUS).unwrap_or_default();
         Quote { id: id.clone(), sender: c.participant.clone().unwrap_or_default(), text, chat }
     });
-    (quote, forwarded)
+    (quote, forwarded, score)
 }
 
 
@@ -2305,9 +2312,9 @@ fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, p
             Some(Item::New(m)) => m,
             _ => Msg { id, from_me, sender, push_name, ts, kind: x.kind, ..Default::default() },
         };
-        let (q, fwd) = ctx_quote(x.ctx.as_ref());
+        let (q, fwd, score) = ctx_quote(x.ctx.as_ref());
         out.mentions = x.ctx.map(|c| c.mentioned_jid).unwrap_or_default();
-        (out.quote, out.forwarded) = (q, fwd);
+        (out.quote, out.forwarded, out.fwd_score) = (q, fwd, score);
         out.text = x.text;
         out.cards = x.cards;
         out.text_in_card = x.text_in_card && !out.cards.is_empty();
@@ -2481,10 +2488,11 @@ fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, p
     } else {
         return Some(Item::New(unsupported(m, out)));
     }
-    let (q, fwd) = ctx_quote(ctx);
+    let (q, fwd, score) = ctx_quote(ctx);
     out.mentions = ctx.map(|c| c.mentioned_jid.clone()).unwrap_or_default();
     out.quote = q;
     out.forwarded = fwd;
+    out.fwd_score = score;
     Some(Item::New(out))
 }
 
@@ -2551,6 +2559,43 @@ mod tests {
         assert_eq!(receipts_status(&[r(Some(1), Some(2))]), Some(Status::Read));
         // a group: one has read it, one only got it
         assert_eq!(receipts_status(&[r(Some(1), Some(2)), r(Some(1), None)]), Some(Status::Delivered));
+    }
+
+    #[test]
+    fn forwards_carry_the_label_and_the_count() {
+        use super::*;
+        let parse = |m: &wa::Message| match convert(m, "X".into(), false, "a@s.whatsapp.net".into(), String::new(), 1) {
+            Some(Item::New(m)) => m,
+            _ => panic!("not a message"),
+        };
+        // your own message: no label, and the quote it replied to is dropped
+        let mut ctx = wa::ContextInfo::default();
+        ctx.stanza_id = Some("Q".into());
+        let mut own = wa::Message::text_with_context("hi".to_string(), ctx);
+        assert!(parse(&own).quote.is_some());
+        mark_forwarded(&mut own, 0);
+        let m = parse(&own);
+        assert!(!m.forwarded && m.quote.is_none());
+        assert_eq!(m.text, "hi");
+        // someone else's: "Forwarded", counted
+        let mut other = wa::Message::text("hi".to_string());
+        mark_forwarded(&mut other, 1);
+        let m = parse(&other);
+        assert!(m.forwarded && !m.forwarded_many());
+        assert_eq!((m.fwd_score, m.text.as_str()), (1, "hi"));
+        // a photo that came with its own count goes on counting from it
+        let mut c = wa::ContextInfo::default();
+        c.is_forwarded = Some(true);
+        c.forwarding_score = Some(4);
+        let mut img = wa::message::ImageMessage::default();
+        img.context_info = MessageField::some(c);
+        let mut photo = wa::Message::default();
+        photo.image_message = MessageField::some(img);
+        assert_eq!(parse(&photo).fwd_score, 4);
+        mark_forwarded(&mut photo, 2);
+        let m = parse(&photo);
+        assert_eq!(m.fwd_score, 5);
+        assert!(m.forwarded_many());
     }
 
     #[test]

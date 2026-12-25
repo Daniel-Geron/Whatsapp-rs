@@ -128,6 +128,9 @@ pub struct Msg {
     pub revoked: bool,
     #[serde(default)]
     pub forwarded: bool,
+    /// How many times it was forwarded on its way here (from 5 it's "Forwarded many times").
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub fwd_score: u32,
     #[serde(default)]
     pub starred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -862,6 +865,22 @@ fn is_zero(v: &i64) -> bool {
     *v == 0
 }
 
+/// From this many forwards a message says "Forwarded many times", as on the phone.
+pub const FORWARDED_MANY: u32 = 5;
+
+impl Msg {
+    /// Shows "Forwarded many times" instead of "Forwarded".
+    pub fn forwarded_many(&self) -> bool {
+        self.forwarded && self.fwd_score >= FORWARDED_MANY
+    }
+
+    /// The forwarding count a copy gets when you forward this. 0 means no "Forwarded" label:
+    /// like the phone, a message you wrote yourself isn't marked when you forward it.
+    pub fn forward_score(&self) -> u32 {
+        if self.from_me && !self.forwarded { 0 } else { self.fwd_score.max(self.forwarded as u32) + 1 }
+    }
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
@@ -1046,6 +1065,18 @@ mod tests {
         s.favorites = vec!["1@lid".into(), "972@s.whatsapp.net".into(), "g@g.us".into()];
         s.learn_lid("1@lid", "972@s.whatsapp.net");
         assert_eq!(s.favorites, ["972@s.whatsapp.net", "g@g.us"]);
+    }
+
+    #[test]
+    fn forwarding_marks_only_other_peoples_messages() {
+        let m = |from_me, forwarded, fwd_score| Msg { from_me, forwarded, fwd_score, ..Default::default() };
+        assert_eq!(m(true, false, 0).forward_score(), 0, "you wrote it: no label");
+        assert_eq!(m(false, false, 0).forward_score(), 1);
+        assert_eq!(m(true, true, 1).forward_score(), 2, "a forward of yours, forwarded again");
+        assert_eq!(m(false, true, 0).forward_score(), 2, "forwarded, count unknown");
+        assert!(!m(false, true, 4).forwarded_many());
+        assert!(m(false, true, 5).forwarded_many());
+        assert!(!m(false, false, 9).forwarded_many());
     }
 
     #[test]

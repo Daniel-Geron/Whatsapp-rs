@@ -21,7 +21,22 @@ pub fn thumbnail(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((w, h, out))
 }
 
+/// Windows' own Downloads folder: the user may have moved it to another disk, so it isn't always
+/// the one in their user folder.
 fn downloads_dir() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // (tests stay out of the real one)
+    if !cfg!(test) && !crate::sys::headless() {
+        // SAFETY: on success it's a text that ends in a zero and is ours to free
+        if let Ok(p) = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) } {
+            let d = PathBuf::from(unsafe { p.to_hstring() }.to_os_string());
+            unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+            if d.is_dir() {
+                return d;
+            }
+        }
+    }
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| ".".into());
     let d = home.join("Downloads");
     if d.is_dir() { d } else { home }

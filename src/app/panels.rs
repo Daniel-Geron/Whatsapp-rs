@@ -124,6 +124,22 @@ pub(super) fn call_arrow(p: &egui::Painter, c: egui::Pos2, out: bool, col: Color
     p.line_segment([tip, tip + (back - side) * 0.7071], st);
 }
 
+/// WhatsApp's "forwarded" arrow, its left edge at `l` and centred on `cy`: an arrowhead
+/// pointing right with a tail curving down to the left, and a second arrowhead for
+/// "forwarded many times".
+pub(super) fn forward_arrow(p: &egui::Painter, l: f32, cy: f32, many: bool, col: Color32) {
+    let head = |x: f32| {
+        let pts = vec![pos2(x + 5.0, cy - 1.5), pos2(x, cy - 6.0), pos2(x, cy + 3.0)];
+        p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+    };
+    let tail = [pos2(l + 8.0, cy - 1.5), pos2(l + 1.5, cy - 1.5), pos2(l + 1.5, cy + 5.0)];
+    p.add(egui::epaint::QuadraticBezierShape::from_points_stroke(tail, false, Color32::TRANSPARENT, Stroke::new(1.9, col)));
+    head(l + 7.5);
+    if many {
+        head(l + 13.0);
+    }
+}
+
 /// Lays `add` out `left` points in from the left, `w` wide (wrapped text keeps the indent).
 pub(super) fn indented(ui: &mut Ui, left: f32, w: f32, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
