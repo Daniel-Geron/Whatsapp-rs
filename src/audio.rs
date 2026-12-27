@@ -383,6 +383,22 @@ impl Player {
             .name("player".into())
             .spawn(move || {
                 let (pcm, pos, paused, done, stop, spd) = shared;
+                if crate::sys::headless() {
+                    // window-less tests never open the speakers: a clock moves the position
+                    let _ = ready_tx.send(Ok(()));
+                    let frames = (pcm.samples.len() / pcm.channels.max(1)) as f64;
+                    while !stop.load(Ordering::Relaxed) && !done.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        if !paused.load(Ordering::Relaxed) {
+                            let p = f64::from_bits(pos.load(Ordering::Relaxed)) + pcm.rate as f64 * 0.02 * f32::from_bits(spd.load(Ordering::Relaxed)) as f64;
+                            pos.store(p.min(frames).to_bits(), Ordering::Relaxed);
+                            if p + 1.0 >= frames {
+                                done.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    return;
+                }
                 let stream = match open_output(pcm, pos, paused, done.clone(), spd) {
                     Ok(s) => {
                         let _ = ready_tx.send(Ok(()));

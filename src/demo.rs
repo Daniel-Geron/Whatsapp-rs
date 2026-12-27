@@ -72,6 +72,8 @@ pub fn store() -> Store {
     c.upsert(photo);
     let mut r = mk(true, "", 3500, "Wow, where is that?");
     r.status = Status::Read;
+    r.note_seen(dana, Status::Delivered, now - 3495);
+    r.note_seen(dana, Status::Read, now - 3200);
     c.upsert(r);
     let mut q = mk(false, dana, 600, "Near Mitzpe Ramon. We should go together sometime");
     q.quote = Some(Quote { id: "DEMO0005".into(), sender: s.me.clone(), text: "Wow, where is that?".into(), ..Default::default() });
@@ -97,6 +99,14 @@ pub fn store() -> Store {
     let mut mine = mk(true, "", 6000, "Coming, I'll bring wine 🍷");
     mine.reactions.push(("972503333333@s.whatsapp.net".into(), "👍".into()));
     mine.reactions.push(("972502222222@s.whatsapp.net".into(), "👍".into()));
+    // Message info: Mom and Yossi read it, Ronen has only got it
+    for (who, got, read) in [("972503333333@s.whatsapp.net", 5990, 5400), ("972502222222@s.whatsapp.net", 5980, 4100), ("972504444444@s.whatsapp.net", 5900, 0)] {
+        mine.note_seen(who, Status::Delivered, now - got);
+        if read > 0 {
+            mine.note_seen(who, Status::Read, now - read);
+        }
+    }
+    mine.status = Status::Delivered;
     c.upsert(mine);
     let mut doc = mk(false, "972503333333@s.whatsapp.net", 1500, "");
     doc.id = "DEMOPDF".into();
@@ -137,6 +147,11 @@ pub fn store() -> Store {
     let mut v = mk(true, "", 2 * day - 60, "");
     v.kind = Kind::Voice;
     v.media = Some(Media { seconds: 14, waveform: voice(14).waveform(64), ..Default::default() });
+    c.upsert(v);
+    // a second one right after (it plays on its own when the first ends)
+    let mut v = mk(true, "", 2 * day - 70, "");
+    v.kind = Kind::Voice;
+    v.media = Some(Media { seconds: 6, waveform: voice(6).waveform(64), ..Default::default() });
     c.upsert(v);
     s.chats.insert(s.me.clone(), c);
 
@@ -285,7 +300,12 @@ pub fn store() -> Store {
     st.upsert(status("DEMOST2", dana, 2 * 3600, "Best coffee in town ☕", 0xFF00897B, false));
     st.upsert(status("DEMOST3", "972505555555@s.whatsapp.net", 5 * 3600, "Exam done!! 🎉🎉", 0xFFD81B60, false));
     st.upsert(status("DEMOST4", alex, 20 * 3600, "Shipping v2 today 🚀", 0xFF1E88E5, true));
-    st.upsert(status("DEMOST5", "", 6 * 3600, "Building a WhatsApp client in Rust", 0xFF5E35B1, true));
+    let mut mine = status("DEMOST5", "", 6 * 3600, "Building a WhatsApp client in Rust", 0xFF5E35B1, true);
+    // who has seen yours ("Viewed by")
+    for (who, ago) in [(dana, 5 * 3600), (alex, 4 * 3600), ("972503333333@s.whatsapp.net", 3600)] {
+        mine.note_seen(who, Status::Read, now - ago);
+    }
+    st.upsert(mine);
     s.chats.insert(crate::net::STATUS.into(), st);
     s.favorites = vec![dana.into(), "120363000000000001@g.us".into()];
     // a call history for the Calls tab
@@ -327,7 +347,7 @@ pub fn live_event(n: u32) -> Vec<crate::net::Net> {
         2 => vec![Net::Typing { chat: fam.clone(), who: mom.clone(), on: true }],
         3 => vec![Net::Items { items: vec![(fam.clone(), Item::New(msg(&mom, &format!("family message {n}"))))], live: true }],
         4 => vec![
-            Net::Receipt { chat: dana.clone(), ids: vec!["DEMO0005".into()], status: Status::Read },
+            Net::Receipt { chat: dana.clone(), ids: vec!["DEMO0005".into()], status: Status::Read, who: dana.clone(), ts: now },
             Net::Items { items: vec![(dana.clone(), Item::React { target: "DEMO0005".into(), who: dana.clone(), emoji: "😂".into() })], live: true },
         ],
         _ => vec![Net::Items { items: vec![(mom.clone(), Item::New(msg(&mom, "📷")))], live: true }],

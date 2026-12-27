@@ -38,7 +38,9 @@ pub enum Net {
     /// delivered all at once when it connects again.
     Missed(Vec<(String, Item)>),
     History(Box<History>),
-    Receipt { chat: String, ids: Vec<String>, status: Status },
+    /// Messages got, read or played by `who` (a user JID; empty for the server's own "sent")
+    /// at `ts` (Unix seconds).
+    Receipt { chat: String, ids: Vec<String>, status: Status, who: String, ts: i64 },
     Typing { chat: String, who: String, on: bool },
     /// Someone came online or went offline (with when, if they share their last seen).
     Presence { who: String, online: bool, last_seen: Option<i64> },
@@ -63,8 +65,10 @@ pub enum Net {
     Downloaded { chat: String, id: String, result: Result<PathBuf, String> },
     /// `Ok(None)`: no picture (or it's hidden); `Err`: couldn't be fetched.
     Avatar { jid: String, bytes: Result<Option<Vec<u8>>, ()> },
-    /// Full-size image bytes for the viewer.
+    /// Full-size image bytes for the viewer (or for copying the picture).
     Image { chat: String, id: String, result: Result<Vec<u8>, String> },
+    /// A picture went on the clipboard (or couldn't).
+    ImageCopied(Result<(), String>),
     /// The sound of the video in the viewer, decoded.
     VideoAudio { id: String, pcm: crate::audio::Pcm },
     /// A voice / audio message, downloaded and decoded for playing.
@@ -504,6 +508,22 @@ impl Conn {
                     if let Err(e) = client.mark_as_read(&to, who.as_ref(), chunk).await {
                         log::warn!("read receipt: {e}");
                     }
+                }
+            }
+        });
+    }
+
+    /// Says voice messages were listened to (the sender's blue microphone, and your phone
+    /// stops showing them as new), addressed like read receipts.
+    pub fn mark_played(&self, chat: String, ids: Vec<(String, String, String)>) {
+        let Some(client) = self.client() else { return };
+        self.rt.spawn(async move {
+            for ((to, who), ids) in read_groups(&chat, ids) {
+                let Ok(to) = to.parse::<Jid>() else { continue };
+                let who = who.and_then(|w| w.parse::<Jid>().ok());
+                let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                if let Err(e) = client.mark_as_played(&to, who.as_ref(), &refs).await {
+                    log::warn!("played receipt: {e}");
                 }
             }
         });
@@ -1793,12 +1813,14 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
                 emit(Net::ChatMeta { jid: chat, meta: Meta::Read(true) });
                 return;
             }
-            emit(Net::Receipt { chat, ids, status });
+            // the receipt's sender is who got or read it (the member, in a group)
+            let who = jid_str(&r.source.sender);
+            emit(Net::Receipt { chat, ids, status, who, ts: r.timestamp.as_secs() });
         }
         Event::ServerAck(a) => {
             if a.class.as_deref() == Some("message") && a.error.is_none() {
                 if let Some(from) = &a.from {
-                    emit(Net::Receipt { chat: jid_str(from), ids: vec![a.id.clone()], status: Status::Sent });
+                    emit(Net::Receipt { chat: jid_str(from), ids: vec![a.id.clone()], status: Status::Sent, who: String::new(), ts: now() });
                 }
             }
         }
@@ -2000,6 +2022,14 @@ fn convert_history(h: &wa::HistorySync) -> History {
             let item = match item {
                 Item::New(mut m) => {
                     // the phone keeps who got and read it in the receipts, not always in `status`
+                    if from_me {
+                        // and when each person got and read it, for Message info
+                        for u in &w.user_receipt {
+                            for (st, t) in [(Status::Delivered, u.receipt_timestamp), (Status::Read, u.read_timestamp), (Status::Played, u.played_timestamp)] {
+                                m.note_seen(&u.user_jid, st, t.unwrap_or(0));
+                            }
+                        }
+                    }
                     m.status = if from_me {
                         status_of(w.status).max(receipts_status(&w.user_receipt).unwrap_or(Status::Sent))
                     } else if status {

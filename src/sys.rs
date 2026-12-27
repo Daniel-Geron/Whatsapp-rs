@@ -22,6 +22,11 @@ pub fn headless() -> bool {
     TEST_DIR.get().is_some()
 }
 
+/// The window-less test mode's folder, if it's on.
+pub fn test_dir() -> Option<&'static std::path::Path> {
+    TEST_DIR.get().map(|d| d.as_path())
+}
+
 /// Turns the window-less test mode on: settings, chats and caches go to a fresh folder inside
 /// `dir`, so the real ones are never read or changed. Call first thing, before other threads.
 pub fn start_headless(dir: &std::path::Path) {
@@ -30,7 +35,7 @@ pub fn start_headless(dir: &std::path::Path) {
         let _ = std::fs::remove_dir_all(dir.join(sub));
         let _ = std::fs::create_dir_all(dir.join(sub));
     }
-    for f in ["opened.txt", "copied.txt", "notified.txt", "sounds.txt"] {
+    for f in ["opened.txt", "copied.txt", "copied.png", "notified.txt", "sounds.txt"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     // SAFETY: called at the start of main, before any other thread exists
@@ -209,6 +214,13 @@ pub fn register_notifications() {
     if std::fs::read(&icon).ok().as_deref() != Some(&png[..]) {
         let _ = std::fs::write(&icon, png);
     }
+    // the arrow on a notification's reply box
+    let send = dir.join("send-v1.png");
+    let png = crate::icon::png(&send_arrow(32), 32, 32);
+    if std::fs::read(&send).ok().as_deref() != Some(&png[..]) {
+        let _ = std::fs::write(&send, png);
+    }
+    let _ = SEND_ICON.set(send.to_string_lossy().replace('\\', "/"));
     let key = format!(r"Software\Classes\AppUserModelId\{AUMID}");
     set(&key, Some("DisplayName"), TITLE);
     set(&key, Some("IconUri"), &icon.to_string_lossy());
@@ -217,6 +229,33 @@ pub fn register_notifications() {
         set(r"Software\Classes\whatsapprs", Some("URL Protocol"), "");
         set(r"Software\Classes\whatsapprs\shell\open\command", None, &format!("\"{}\" \"%1\"", exe.display()));
     }
+}
+
+/// The reply box's send arrow file (forward slashes, for a `file:///` link).
+static SEND_ICON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// A grey paper-plane arrow pointing right, `n`×`n` RGBA, smoothed by 4×4 samples a pixel.
+fn send_arrow(n: u32) -> Vec<u8> {
+    let k = n as f32 / 32.0;
+    let poly = [(4.0, 5.0), (28.0, 16.0), (4.0, 27.0), (8.5, 16.0)].map(|(x, y)| (x * k, y * k));
+    let inside = |x: f32, y: f32| {
+        let mut odd = false;
+        for i in 0..poly.len() {
+            let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+            if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1) {
+                odd = !odd;
+            }
+        }
+        odd
+    };
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    for py in 0..n {
+        for px in 0..n {
+            let hits = (0..16).filter(|i| inside(px as f32 + (i % 4) as f32 / 4.0 + 0.125, py as f32 + (i / 4) as f32 / 4.0 + 0.125)).count();
+            out.extend_from_slice(&[0x86, 0x96, 0xa0, (hits * 255 / 16) as u8]);
+        }
+    }
+    out
 }
 
 fn esc(s: &str) -> String {
@@ -232,6 +271,8 @@ pub const MUTE_TIMES: [(&str, &str, i64); 5] =
 pub static TOAST_MUTES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 /// Chats whose notification's "Mark as read" button was clicked (taken the same way).
 pub static TOAST_READS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Replies typed in a notification's box: the chat and the text (taken the same way).
+pub static TOAST_REPLIES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 pub static TOAST_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
 /// The newest notification of each chat. Windows only reports button clicks while these live.
@@ -250,6 +291,21 @@ fn picked_mute(args: &windows::core::Ref<windows::core::IInspectable>) -> Option
     Some(v.cast::<IPropertyValue>().ok()?.GetString().ok()?.to_string())
 }
 
+/// The text typed in a notification's reply box, if its send button was what was clicked.
+fn typed_reply(args: &windows::core::Ref<windows::core::IInspectable>) -> Option<String> {
+    use windows::Foundation::IPropertyValue;
+    use windows::UI::Notifications::ToastActivatedEventArgs;
+    use windows::core::Interface;
+    let a = args.as_ref()?.cast::<ToastActivatedEventArgs>().ok()?;
+    if a.Arguments().ok()? != "reply" {
+        return None;
+    }
+    let v = a.UserInput().ok()?.Lookup(&HSTRING::from("reply")).ok()?;
+    let t = v.cast::<IPropertyValue>().ok()?.GetString().ok()?.to_string();
+    let t = t.trim().replace("\r\n", "\n").replace('\r', "\n");
+    (!t.is_empty()).then_some(t)
+}
+
 /// Whether this notification button (by its `arguments`) was the one clicked.
 fn clicked(args: &windows::core::Ref<windows::core::IInspectable>, what: &str) -> bool {
     use windows::UI::Notifications::ToastActivatedEventArgs;
@@ -264,11 +320,16 @@ fn toast_xml(title: &str, body: &str, sound: bool) -> String {
     x += &format!("<text>{}</text>", esc(title));
     x += &format!("<text>{}</text>", esc(body));
     x += "</binding></visual>";
-    x += r#"<actions><input id="time" type="selection" title="Mute this chat for" defaultInput="1h">"#;
+    // a box to answer right there (its send arrow sits in the box), then mute and read
+    x += r#"<actions><input id="reply" type="text" placeHolderContent="Type a reply"/>"#;
+    x += r#"<input id="time" type="selection" title="Mute this chat for" defaultInput="1h">"#;
     for (id, label, _) in MUTE_TIMES {
         x += &format!(r#"<selection id="{id}" content="{label}"/>"#);
     }
-    x += r#"</input><action content="Mute" arguments="mute" activationType="foreground"/>"#;
+    x += "</input>";
+    let img = SEND_ICON.get().map(|p| format!(r#" imageUri="file:///{}""#, esc(p))).unwrap_or_default();
+    x += &format!(r#"<action content="Send" arguments="reply" activationType="foreground" hint-inputId="reply"{img}/>"#);
+    x += r#"<action content="Mute" arguments="mute" activationType="foreground"/>"#;
     x += r#"<action content="Mark as read" arguments="read" activationType="foreground"/></actions>"#;
     if !sound {
         x += r#"<audio silent="true"/>"#;
@@ -276,8 +337,8 @@ fn toast_xml(title: &str, body: &str, sound: bool) -> String {
     x + "</toast>"
 }
 
-/// Shows a message notification, with a list to mute the chat for a while and a button to
-/// mark it read. There is one per chat: a newer one replaces the older one.
+/// Shows a message notification, with a box to reply, a list to mute the chat for a while
+/// and a button to mark it read. There is one per chat: a newer one replaces the older one.
 pub fn notify(title: &str, body: &str, chat: &str, sound: bool) {
     if test_note("notified.txt", &format!("{title}: {body}")) {
         return;
@@ -291,6 +352,9 @@ pub fn notify(title: &str, body: &str, chat: &str, sound: bool) {
         toast.Activated(&TypedEventHandler::new(move |_, args| {
             let picked = if let Some(time) = picked_mute(&args) {
                 TOAST_MUTES.lock().unwrap().push((jid.clone(), time));
+                true
+            } else if let Some(text) = typed_reply(&args) {
+                TOAST_REPLIES.lock().unwrap().push((jid.clone(), text));
                 true
             } else if clicked(&args, "read") {
                 TOAST_READS.lock().unwrap().push(jid.clone());
@@ -751,7 +815,19 @@ mod tests {
         let doc = XmlDocument::new().unwrap();
         doc.LoadXml(&HSTRING::from(toast_xml("A & B <x>", "it's \"fine\"", false))).unwrap();
         assert_eq!(doc.GetElementsByTagName(&HSTRING::from("selection")).unwrap().Length().unwrap(), 5);
-        // Mute and Mark as read
-        assert_eq!(doc.GetElementsByTagName(&HSTRING::from("action")).unwrap().Length().unwrap(), 2);
+        // Send (beside the reply box), Mute and Mark as read
+        assert_eq!(doc.GetElementsByTagName(&HSTRING::from("action")).unwrap().Length().unwrap(), 3);
+        assert_eq!(doc.GetElementsByTagName(&HSTRING::from("input")).unwrap().Length().unwrap(), 2);
+    }
+
+    #[test]
+    fn send_arrow_is_drawn() {
+        let px = super::send_arrow(32);
+        assert_eq!(px.len(), 32 * 32 * 4);
+        let alpha = |x: usize, y: usize| px[(y * 32 + x) * 4 + 3];
+        // solid in the middle of the arrow, clear outside it and in its notch
+        assert_eq!(alpha(14, 16), 255);
+        assert_eq!(alpha(30, 4), 0);
+        assert_eq!(alpha(5, 16), 0);
     }
 }

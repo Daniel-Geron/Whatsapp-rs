@@ -46,6 +46,7 @@ pub mod icon {
     pub const BLOCK: &str = "\u{E8F8}";
     pub const EXIT: &str = "\u{E7E8}";
     pub const CHECK: &str = "\u{E73E}";
+    pub const INFO: &str = "\u{E946}";
     pub const TIMER: &str = "\u{E916}";
     pub const ADD_PERSON: &str = "\u{E8FA}";
     pub const POLL: &str = "\u{E9D2}";

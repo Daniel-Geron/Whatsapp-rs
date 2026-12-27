@@ -50,6 +50,35 @@ pub fn load(bytes: &[u8]) -> Option<image::DynamicImage> {
     r.decode().ok()
 }
 
+/// Puts a photo or sticker file on the clipboard (an animated sticker gives its first frame).
+/// Decoding and encoding a big photo takes a moment: call it off the UI thread.
+pub fn copy_image_file(path: &std::path::Path) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let img = load(&bytes).ok_or("it isn't a picture this app can read")?;
+    copy_rgba(img.to_rgba8())
+}
+
+/// Puts a picture already in memory on the clipboard (`--demo`'s made-up stickers).
+pub fn copy_color_image(img: &egui::ColorImage) -> Result<(), String> {
+    let px: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    let rgba = image::RgbaImage::from_raw(img.width() as u32, img.height() as u32, px).ok_or("bad picture")?;
+    copy_rgba(rgba)
+}
+
+/// The clipboard gets it as a PNG, which keeps a sticker's see-through parts in apps that take
+/// one, and as a Windows bitmap for the rest. In the window-less test mode it's saved as
+/// `copied.png` in the test folder instead, so a test never touches the real clipboard.
+fn copy_rgba(img: image::RgbaImage) -> Result<(), String> {
+    if let Some(dir) = crate::sys::test_dir() {
+        img.save(dir.join("copied.png")).map_err(|e| e.to_string())?;
+        crate::sys::test_note("copied.txt", &format!("[picture {}x{}]", img.width(), img.height()));
+        return Ok(());
+    }
+    let (width, height) = (img.width() as usize, img.height() as usize);
+    let data = arboard::ImageData { width, height, bytes: img.into_raw().into() };
+    arboard::Clipboard::new().and_then(|mut c| c.set_image(data)).map_err(|e| e.to_string())
+}
+
 fn limits() -> image::Limits {
     let mut l = image::Limits::default();
     l.max_image_width = Some(16384);

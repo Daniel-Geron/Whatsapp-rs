@@ -158,6 +158,25 @@ pub struct Msg {
     /// A text status's background color (ARGB); 0 = none.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub bg: u32,
+    /// Your messages: who got, read and played them, and when (for *Message info*).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<Seen>,
+}
+
+/// When one person got, read and played a message of yours (Unix seconds, 0 = not yet).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    pub who: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub got: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub read: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub played: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 /// A box in a message: a contact, a place, an invitation, or just buttons (see `kinds.rs`).
@@ -473,9 +492,16 @@ impl Chat {
             let hd = old.media.take().filter(|x| x.hd);
             let (edited, revoked, text) = (old.edited, old.revoked, std::mem::take(&mut old.text));
             let via = std::mem::take(&mut old.via);
+            let seen = std::mem::take(&mut old.seen);
             *old = m;
             if old.via.is_empty() {
                 old.via = via;
+            }
+            // who got and read it: what both copies know, each first time kept
+            for s in seen {
+                for (st, t) in [(Status::Delivered, s.got), (Status::Read, s.read), (Status::Played, s.played)] {
+                    old.note_seen(&s.who, st, t);
+                }
             }
             old.status = status;
             if old.reactions.is_empty() {
@@ -868,7 +894,41 @@ fn is_zero(v: &i64) -> bool {
 /// From this many forwards a message says "Forwarded many times", as on the phone.
 pub const FORWARDED_MANY: u32 = 5;
 
+/// A group message is read by at most this many people kept in *Message info*.
+const SEEN_MAX: usize = 256;
+
 impl Msg {
+    /// Notes a receipt from `who` (a user JID): it got (Delivered), read or played this
+    /// message at `ts`. Reading counts as getting it too, and the first time of each stays.
+    pub fn note_seen(&mut self, who: &str, status: Status, ts: i64) -> bool {
+        if who.is_empty() || ts <= 0 || status < Status::Delivered {
+            return false;
+        }
+        let i = match self.seen.iter().position(|s| s.who == who) {
+            Some(i) => i,
+            None if self.seen.len() < SEEN_MAX => {
+                self.seen.push(Seen { who: who.to_string(), ..Default::default() });
+                self.seen.len() - 1
+            }
+            None => return false,
+        };
+        let s = &mut self.seen[i];
+        let before = s.clone();
+        let set = |t: &mut i64| {
+            if *t == 0 || ts < *t {
+                *t = ts;
+            }
+        };
+        set(&mut s.got);
+        if status >= Status::Read {
+            set(&mut s.read);
+        }
+        if status == Status::Played {
+            set(&mut s.played);
+        }
+        *s != before
+    }
+
     /// Shows "Forwarded many times" instead of "Forwarded".
     pub fn forwarded_many(&self) -> bool {
         self.forwarded && self.fwd_score >= FORWARDED_MANY

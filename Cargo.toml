@@ -1,6 +1,6 @@
 [package]
 name = "whatsapp-rs"
-version = "0.2.10"
+version = "0.2.11"
 edition = "2024"
 description = "A lightweight native WhatsApp client for Windows. No Electron, no browser engine."
 license = "MIT"
@@ -39,7 +39,7 @@ log = "0.4"
 base64 = "0.23"
 open = "5"
 ureq = "3"
-arboard = { version = "3.7", default-features = false }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_System_Threading", "Win32_Security", "Win32_UI_Controls_Dialogs", "Win32_Media_Multimedia", "Win32_Media_Audio", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
 windows = { version = "0.62", default-features = false, features = ["std", "Data_Xml_Dom", "UI_Notifications", "Foundation", "Foundation_Collections", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_MediaFoundation", "Data_Pdf", "Storage", "Storage_Streams"] }
