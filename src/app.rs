@@ -124,6 +124,8 @@ struct Attach {
     files: Vec<PathBuf>,
     tex: Option<TextureHandle>,
     focus: bool,
+    /// Send the photo or video as view once (the ① button).
+    once: bool,
 }
 
 /// The full-window viewer: a photo, a sticker, a video or GIF, or a document.
@@ -400,6 +402,9 @@ pub struct App {
     pal: Pal,
     groups_fetched: bool,
     pending_sends: HashSet<String>,
+    /// View-once photos and videos sent since the app started: message id -> the file, for
+    /// *Try again* (the message itself keeps nothing of it).
+    once_files: HashMap<String, PathBuf>,
     /// Receipts that came before their message: message id -> ticks.
     early_receipts: HashMap<String, (Status, Vec<(String, Status, i64)>)>,
     highlight: Option<(String, Instant)>,
@@ -752,6 +757,9 @@ struct Settings {
     /// Emoji picked lately, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     recent_emoji: Vec<String>,
+    /// The picker's Emoji tab was dragged before Stickers. The picker opens on the first tab.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    emoji_first: bool,
     /// Ctrl + / Ctrl − zoom (1 = normal).
     #[serde(default = "full")]
     zoom: f32,
@@ -831,6 +839,35 @@ fn toggle_pick(ids: &mut Vec<String>, anchor: Option<&str>, list: &[Msg], mid: &
     } else {
         ids.push(mid.to_string());
     }
+}
+
+/// What a file goes as when sent view once: a photo or an MP4 video. Anything else goes as a
+/// file, which can't be view once.
+fn once_kind(path: &std::path::Path) -> Option<Kind> {
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let mime = crate::net::mime_for(&name);
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if mime.starts_with("image/") && mime != "image/gif" {
+        Some(Kind::Image)
+    } else if matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+        Some(Kind::Video)
+    } else {
+        None
+    }
+}
+
+/// WhatsApp's view-once mark: a "1" in a ring that's open at the top right.
+fn once_mark(p: &egui::Painter, c: egui::Pos2, r: f32, col: Color32) {
+    let n = 24;
+    let pts: Vec<egui::Pos2> = (0..=n)
+        .map(|i| {
+            // from 12 o'clock round to about 2 o'clock, leaving that bit open
+            let a = -std::f32::consts::FRAC_PI_2 - (i as f32 / n as f32) * std::f32::consts::TAU * 0.86;
+            c + vec2(a.cos(), a.sin()) * r
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, Stroke::new((r * 0.16).max(1.2), col)));
+    p.text(c + vec2(0.0, r * 0.04), Align2::CENTER_CENTER, "1", bold(r * 1.15), col);
 }
 
 /// A message of yours that can still be deleted for everyone.
@@ -1227,6 +1264,7 @@ impl App {
             pal: theme::pal(true),
             groups_fetched: false,
             pending_sends: HashSet::new(),
+            once_files: HashMap::new(),
             early_receipts: HashMap::new(),
             highlight: None,
             focus_composer: false,
@@ -1539,8 +1577,7 @@ impl App {
                 // retry what failed while offline; and whether the people you talk to most
                 // are online (the green dots in the list)
                 if let Some(c) = &self.conn {
-                    let recent: Vec<String> = self.store.sorted_ids().into_iter().filter(|j| j.ends_with("@s.whatsapp.net") && !self.store.is_me(j)).take(20).collect();
-                    for j in self.open.iter().cloned().chain(recent) {
+                    for j in self.presence_watch() {
                         c.subscribe_presence(j);
                     }
                 }
@@ -1630,7 +1667,8 @@ impl App {
                     match found {
                         Some((k, i)) => {
                             let m = &mut self.store.chats.get_mut(&k).unwrap().messages[i];
-                            if m.from_me && m.status < status {
+                            // (and a view-once one of theirs you opened on your phone)
+                            if (m.from_me || (m.once && status == Status::Played)) && m.status < status {
                                 m.status = status;
                                 self.store.dirty = true;
                             }
@@ -2666,7 +2704,41 @@ impl App {
         }
     }
 
-    fn send_files(&mut self, chat: String, files: Vec<PathBuf>) {
+    /// Whose online status to follow: the open chat and the 20 people you talk to most (the
+    /// green dots in the list).
+    fn presence_watch(&self) -> Vec<String> {
+        let recent = self.store.sorted_ids().into_iter().filter(|j| (j.ends_with("@s.whatsapp.net") || j.ends_with("@lid")) && !self.store.is_me(j)).take(20);
+        let mut out: Vec<String> = self.open.iter().cloned().chain(recent).collect();
+        out.dedup();
+        out
+    }
+
+    /// Sends files picked, pasted or dropped, the draft as the first one's caption. `once`: a
+    /// single photo or video, as view once.
+    fn send_files(&mut self, chat: String, files: Vec<PathBuf>, once: bool) {
+        let once = once && files.len() == 1 && files.first().is_some_and(|f| once_kind(f).is_some());
+        if self.demo {
+            // nothing goes out; the messages show as if sent, to try things with
+            let caption = self.drafts.remove(&chat).unwrap_or_default().trim().to_string();
+            for (i, f) in files.into_iter().enumerate() {
+                let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let kind = once_kind(&f).unwrap_or(Kind::Document);
+                let msg = Msg {
+                    id: format!("DEMOFILE{}{i}", now()),
+                    from_me: true,
+                    ts: now(),
+                    kind,
+                    text: if i == 0 { caption.clone() } else { String::new() },
+                    status: Status::Delivered,
+                    media: (!once).then(|| crate::store::Media { file_name: name, local: Some(f.clone()), ..Default::default() }),
+                    once,
+                    ..Default::default()
+                };
+                self.store.chat(&chat).upsert(msg);
+            }
+            self.stick_bottom = true;
+            return;
+        }
         let Some(conn) = &self.conn else {
             self.notice("Sending files needs a connection.");
             return;
@@ -2678,20 +2750,25 @@ impl App {
         for (i, f) in files.into_iter().enumerate() {
             let Some(id) = conn.new_id() else { return };
             let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            // placeholder until the upload finishes and the real message replaces it
+            // placeholder until the upload finishes and the real message replaces it (a view-once
+            // one already looks the part: there's nothing of it to show anyway)
             let msg = Msg {
                 id: id.clone(),
                 from_me: true,
                 ts: now(),
-                kind: Kind::Document,
+                kind: if once { once_kind(&f).unwrap_or(Kind::Image) } else { Kind::Document },
                 text: if i == 0 { caption.clone() } else { String::new() },
                 status: Status::Pending,
-                media: Some(crate::store::Media { file_name: name, ..Default::default() }),
+                media: (!once).then(|| crate::store::Media { file_name: name, ..Default::default() }),
+                once,
                 ..Default::default()
             };
             self.pending_sends.insert(id.clone());
+            if once {
+                self.once_files.insert(id.clone(), f.clone());
+            }
             self.store.chat(&chat).upsert(msg);
-            conn.send_file(chat.clone(), id, f, if i == 0 { caption.clone() } else { String::new() }, self.store.chats.get(&chat).map_or(0, |c| c.ephemeral));
+            conn.send_file(chat.clone(), id, f, if i == 0 { caption.clone() } else { String::new() }, self.store.chats.get(&chat).map_or(0, |c| c.ephemeral), once);
         }
         self.stick_bottom = true;
         self.store.dirty = true;
@@ -3068,8 +3145,11 @@ impl App {
                         });
                         conn.send_text(c.clone(), id.clone(), m.text.clone(), quote, m.mentions.clone(), m.link.clone(), ephemeral);
                     }
-                    _ if md.local.as_ref().is_some_and(|p| p.exists()) && m.kind != Kind::Voice => {
-                        conn.send_file(c.clone(), id.clone(), md.local.clone().unwrap(), m.text.clone(), ephemeral);
+                    _ if m.once && self.once_files.get(&id).is_some_and(|p| p.exists()) => {
+                        conn.send_file(c.clone(), id.clone(), self.once_files[&id].clone(), m.text.clone(), ephemeral, true);
+                    }
+                    _ if md.local.as_ref().is_some_and(|p| p.exists()) && m.kind != Kind::Voice && !m.once => {
+                        conn.send_file(c.clone(), id.clone(), md.local.clone().unwrap(), m.text.clone(), ephemeral, false);
                     }
                     _ => {
                         self.notice("This message can't be sent again from here. Send it again from the start.");
@@ -3187,7 +3267,7 @@ impl App {
                 for id in &ids {
                     let Some(i) = ch.find(id) else { continue };
                     let m = &mut ch.messages[i];
-                    if m.starred != on && !m.revoked && m.kind != Kind::System {
+                    if m.starred != on && !m.revoked && m.kind != Kind::System && !(on && m.once) {
                         m.starred = on;
                         acts.push(ChatAct::Star { id: id.clone(), sender: m.sender.clone(), from_me: m.from_me, on });
                     }
@@ -3510,7 +3590,7 @@ impl App {
 
     fn build_sticker_list(&self) -> Vec<(&'static str, Vec<StickerRef>)> {
         let favs: Vec<StickerRef> = self.store.stickers.iter().map(|f| StickerRef { hash: f.hash.clone(), proto: f.proto.clone(), fav: true }).collect();
-        let mut seen: HashSet<String> = favs.iter().map(|f| f.hash.clone()).collect();
+        let is_fav = |h: &str| favs.iter().any(|f| f.hash == h);
         let (mut sent, mut got) = (vec![], vec![]);
         for c in self.store.chats.values().filter(|c| !c.hidden) {
             for m in c.messages.iter().filter(|m| m.kind == Kind::Sticker) {
@@ -3519,17 +3599,21 @@ impl App {
                 }
             }
         }
-        let mut pick = |mut v: Vec<(i64, &String, &Vec<u8>)>| {
+        let pick = |mut v: Vec<(i64, &String, &Vec<u8>)>, seen: &mut HashSet<String>, n: usize| {
             v.sort_by(|a, b| b.0.cmp(&a.0));
             v.into_iter()
                 .filter(|(_, h, _)| seen.insert(h.to_string()))
-                .take(48)
-                .map(|(_, h, p)| StickerRef { hash: h.clone(), proto: p.clone(), fav: false })
+                .take(n)
+                .map(|(_, h, p)| StickerRef { hash: h.clone(), proto: p.clone(), fav: is_fav(h) })
                 .collect::<Vec<_>>()
         };
-        let recent = pick(sent);
-        let others = pick(got);
-        vec![("Favorites", favs), ("Recent", recent), ("From your chats", others)]
+        // the ones you sent lately first, favorites among them too (as on the phone), then
+        // all your favorites, then the rest from your chats (sent longer ago, or to you)
+        let recent = pick(sent.clone(), &mut HashSet::new(), 20);
+        let mut seen: HashSet<String> = favs.iter().chain(&recent).map(|f| f.hash.clone()).collect();
+        sent.extend(got);
+        let others = pick(sent, &mut seen, 48);
+        vec![("Recent", recent), ("Favorites", favs), ("From your chats", others)]
     }
 
     fn sticker_grid(&mut self, ui: &mut Ui, chat: &str, actions: &mut Vec<Action>) {
@@ -7418,14 +7502,14 @@ impl App {
             let picked = self.selected(chat);
             let live: Vec<&Msg> = picked.iter().copied().filter(|m| !m.revoked).collect();
             let copy = if live.len() == 1 {
-                if live[0].text.is_empty() { self.preview(live[0]) } else { live[0].text.clone() }
+                if live[0].text.is_empty() || live[0].once { self.preview(live[0]) } else { live[0].text.clone() }
             } else {
                 // like WhatsApp's own: [date, time] name: text
                 live.iter()
                     .map(|m| {
                         let when = Local.timestamp_opt(m.ts, 0).single().map(|t| t.format("%d/%m/%Y, %H:%M").to_string()).unwrap_or_default();
                         let who = if m.from_me { "You".to_string() } else { self.store.person_name(if m.sender.is_empty() { chat } else { &m.sender }).trim_start_matches("~ ").to_string() };
-                        let text = if m.text.is_empty() { self.preview(m) } else { m.text.clone() };
+                        let text = if m.text.is_empty() || m.once { self.preview(m) } else { m.text.clone() };
                         format!("[{when}] {who}: {text}")
                     })
                     .collect::<Vec<_>>()
@@ -7538,8 +7622,15 @@ impl App {
             (q.id.clone(), ng, tg, col, group)
         });
         let revoked = m.revoked;
+        // view once: a ① and "Photo" (or "Opened"); no picture, no caption, nothing to open
+        let once_g = (m.once && !revoked).then(|| {
+            let opened = m.status >= Status::Played;
+            p.layout_no_wrap(m.once_label(false).to_string(), if opened { font(14.5) } else { bold(14.5) }, if opened { pal.dim } else { text_col })
+        });
         let body_text = if revoked {
             if m.from_me { "🚫 You deleted this message".to_string() } else { "🚫 This message was deleted".to_string() }
+        } else if once_g.is_some() {
+            String::new()
         } else if let Some(pl) = &m.poll {
             pl.question.clone()
         } else if m.text_in_card {
@@ -7664,6 +7755,12 @@ impl App {
                 meta_inline = true;
                 content_w = content_w.max(last_w + meta_w + 12.0);
             }
+        }
+        if let Some(g) = &once_g {
+            // one row: ① Photo, then the time and ticks at its end
+            content_w = content_w.max(26.0 + g.size().x + 14.0 + meta_w);
+            h += 24.0;
+            meta_inline = true;
         }
         let poll_h = poll.as_ref().map_or(0.0, |pl| 22.0 + pl.options.len() as f32 * 46.0);
         if poll.is_some() {
@@ -7890,6 +7987,27 @@ impl App {
                 dresp.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
             y += media_size.y + if body_g.is_some() { 4.0 } else { 0.0 };
+        }
+        if let Some(g) = once_g {
+            let (gw, gh) = (g.size().x, g.size().y);
+            let opened = m.status >= Status::Played;
+            // the ① in green until it's opened (theirs, which you still have to open on your phone)
+            let mark = if opened || m.from_me { meta_col } else { pal.accent };
+            once_mark(ui.painter(), pos2(left + 10.0, y + 12.0), 8.5, mark);
+            let gc = if opened { pal.dim } else { text_col };
+            ui.painter().galley(pos2(left + 26.0, y + 12.0 - gh / 2.0), g, gc);
+            let tip = if m.from_me {
+                "You sent this as view once: it can't be opened again"
+            } else if opened {
+                "You opened this view-once message on your phone"
+            } else {
+                "View once: for your privacy, this opens only on your phone"
+            };
+            let or = ui.interact(Rect::from_min_size(pos2(left, y), vec2(26.0 + gw, 24.0)), Id::new(("once", chat, &m.id)), Sense::click());
+            if or.on_hover_text(tip).clicked() {
+                self.notice(tip);
+            }
+            y += 24.0;
         }
         let mut selected: Option<String> = None;
         if let Some(g) = body_g {
@@ -8125,7 +8243,9 @@ impl App {
             let fav = self.store.stickers.iter().any(|f| f.hash == md.hash);
             (md.hash.clone(), md.proto.clone(), fav)
         });
-        let text = m.text.clone();
+        // a view-once message can't be copied, forwarded, starred or pinned (as on the phone)
+        let once = m.once;
+        let text = if once { String::new() } else { m.text.clone() };
         let mid = m.id.clone();
         let starred = m.starred;
         let mine = m.reactions.iter().find(|(w, _)| w == "me").map(|(_, e)| e.clone());
@@ -8190,13 +8310,13 @@ impl App {
             if m.from_me && m.status == Status::Error && mi(ui, icon::RETRY, "Try again").clicked() {
                 actions.push(Action::Retry(chat_s.clone(), mid.clone()));
             }
-            if mi(ui, icon::FORWARD, "Forward").clicked() {
+            if !once && mi(ui, icon::FORWARD, "Forward").clicked() {
                 actions.push(Action::Forward(chat_s.clone(), mid.clone()));
             }
-            if mi(ui, if starred { icon::STAR_FILL } else { icon::STAR }, if starred { "Unstar" } else { "Star" }).clicked() {
+            if (!once || starred) && mi(ui, if starred { icon::STAR_FILL } else { icon::STAR }, if starred { "Unstar" } else { "Star" }).clicked() {
                 actions.push(Action::Star(chat_s.clone(), mid.clone()));
             }
-            if mi(ui, icon::PIN, if msg_pinned { "Unpin" } else { "Pin for everyone" }).clicked() {
+            if (!once || msg_pinned) && mi(ui, icon::PIN, if msg_pinned { "Unpin" } else { "Pin for everyone" }).clicked() {
                 actions.push(Action::PinMsg(chat_s.clone(), mid.clone(), !msg_pinned));
             }
             if has_media && mi(ui, icon::DOWNLOAD, "Save to Downloads").clicked() {
@@ -8587,6 +8707,10 @@ impl App {
         ui.painter().text(eb.center(), Align2::CENTER_CENTER, icon::EMOJI, font(20.0), pal.dim);
         if er.on_hover_text("Emoji and stickers").clicked() {
             self.emoji_open = !self.emoji_open;
+            // on the first tab (Stickers, unless Emoji was dragged before it)
+            if self.emoji_open {
+                self.sticker_tab = !self.settings.emoji_first;
+            }
             self.recent_emoji = self.settings.recent_emoji.clone();
             self.emoji_q.clear();
             self.sticker_list = None;
@@ -8873,16 +8997,40 @@ impl App {
                 crate::motion::tag(ui, crate::motion::Motion::Slide(vec2(0.0, 10.0)), 0);
                 egui::Frame::popup(ui.style()).fill(if pal.dark { theme::hex(0x233138) } else { Color32::WHITE }).show(ui, |ui| {
                     ui.set_width(w - 16.0);
+                    // the tabs, in your order: drag one past the other to swap them
+                    let order = if self.settings.emoji_first { [false, true] } else { [true, false] };
+                    let mut tabs: Vec<(bool, egui::Response)> = vec![];
                     ui.horizontal(|ui| {
-                        for (label, stickers) in [(format!("{}  Emoji", icon::EMOJI), false), (format!("{}  Stickers", icon::STICKER), true)] {
+                        for stickers in order {
+                            let label = if stickers { format!("{}  Stickers", icon::STICKER) } else { format!("{}  Emoji", icon::EMOJI) };
                             let on = self.sticker_tab == stickers;
                             let t = egui::RichText::new(label).font(font(13.5)).color(if on { pal.accent } else { pal.dim });
-                            if ui.add(egui::Button::new(t).frame(false)).clicked() && !on {
+                            // (an id of its own, not one from its place in the row, so a drag carries on when the tabs swap)
+                            let r = ui.add(egui::Button::new(t).frame(false).sense(Sense::hover())).rect;
+                            let resp = ui.interact(r, Id::new(("picker-tab", stickers)), Sense::click_and_drag());
+                            if resp.dragged() {
+                                // lifted: a box around the one being moved
+                                ui.painter().rect(resp.rect.expand2(vec2(6.0, 3.0)), 8.0, pal.selected, Stroke::new(1.0, pal.accent.gamma_multiply(0.7)), StrokeKind::Inside);
+                                ui.painter().text(resp.rect.center(), Align2::CENTER_CENTER, if stickers { format!("{}  Stickers", icon::STICKER) } else { format!("{}  Emoji", icon::EMOJI) }, font(13.5), if on { pal.accent } else { pal.text });
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
+                            if resp.clicked() && !on {
                                 self.sticker_tab = stickers;
                                 self.sticker_list = None;
                             }
+                            tabs.push((stickers, resp));
                         }
                     });
+                    if let ([(first, a), (_, b)], Some(x)) = (tabs.as_slice(), ui.ctx().pointer_interact_pos().map(|p| p.x)) {
+                        // the first one dragged past the second's middle, or the second past the first's
+                        if (a.dragged() && x > b.rect.center().x) || (b.dragged() && x < a.rect.center().x) {
+                            self.settings.emoji_first = *first;
+                            self.settings.save();
+                        }
+                    }
+                    if let Some((_, r)) = tabs.iter().find(|(_, r)| r.hovered() && !r.dragged()) {
+                        r.clone().on_hover_text("Drag to change the order. The picker opens on the first tab.");
+                    }
                     ui.separator();
                     if self.sticker_tab {
                         egui::ScrollArea::vertical().id_salt("sticker-grid").max_height(GRID + 64.0).auto_shrink([false, false]).show(ui, |ui| {
@@ -8936,7 +9084,11 @@ impl App {
             self.attach = None;
             return;
         }
-        let (chat, files, tex, focus) = (a.chat.clone(), a.files.clone(), a.tex.clone(), a.focus);
+        let (chat, files, tex, focus, once) = (a.chat.clone(), a.files.clone(), a.tex.clone(), a.focus, a.once);
+        // view once: one photo or video, to a chat (not a status)
+        let once_as = if chat != STATUS && files.len() == 1 { files.first().and_then(|f| once_kind(f)) } else { None };
+        let once = once && once_as.is_some();
+        let mut toggle_once = false;
         // Enter sends, Shift+Enter is a new line in the caption, Escape cancels
         let (mut send, mut cancel) = ctx.input_mut(|i| {
             let before = i.events.len();
@@ -8985,28 +9137,50 @@ impl App {
                     te.request_focus();
                 }
                 ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if files.len() > 1 { format!("{}  Send {}", icon::SEND, files.len()) } else { format!("{}  Send", icon::SEND) };
-                    if ui.add(egui::Button::new(egui::RichText::new(label).font(bold(14.0)).color(Color32::WHITE)).fill(pal.accent).min_size(vec2(96.0, 34.0)).corner_radius(17.0)).clicked() {
-                        send = true;
+                ui.horizontal(|ui| {
+                    // the ① that makes it view once, as on the phone
+                    if let Some(kind) = once_as {
+                        let (r, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                        let g = hov(ui, &resp);
+                        let p = ui.painter();
+                        if once {
+                            p.circle_filled(r.center(), 17.0, pal.accent);
+                        } else if g > 0.0 {
+                            p.circle_filled(r.center(), 17.0, pal.hover.gamma_multiply(g));
+                        }
+                        once_mark(p, r.center(), 9.5, if once { Color32::WHITE } else { pal.dim.lerp_to_gamma(pal.text, g) });
+                        let what = if kind == Kind::Video { "video" } else { "photo" };
+                        let tip = if once { format!("View once is on: they can open this {what} once (click to turn it off)") } else { format!("Send as view once: they can open this {what} once") };
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                            toggle_once = true;
+                        }
+                        if once {
+                            ui.label(egui::RichText::new(if kind == Kind::Video { "Video set to view once" } else { "Photo set to view once" }).font(font(13.0)).color(pal.accent));
+                        }
                     }
-                    if ui.add(egui::Button::new(egui::RichText::new("Cancel").font(font(14.0))).frame(false).min_size(vec2(80.0, 34.0))).clicked() {
-                        cancel = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if files.len() > 1 { format!("{}  Send {}", icon::SEND, files.len()) } else { format!("{}  Send", icon::SEND) };
+                        if ui.add(egui::Button::new(egui::RichText::new(label).font(bold(14.0)).color(Color32::WHITE)).fill(pal.accent).min_size(vec2(96.0, 34.0)).corner_radius(17.0)).clicked() {
+                            send = true;
+                        }
+                        if ui.add(egui::Button::new(egui::RichText::new("Cancel").font(font(14.0))).frame(false).min_size(vec2(80.0, 34.0))).clicked() {
+                            cancel = true;
+                        }
+                    });
                 });
             });
         });
         if let Some(a) = self.attach.as_mut() {
             a.focus = false;
+            if toggle_once {
+                a.once = !once;
+                // back to the caption, to go on typing
+                a.focus = true;
+            }
         }
         if send {
             self.attach = None;
-            if self.demo {
-                self.drafts.remove(&chat);
-                self.notice("Demo mode: nothing is sent.");
-            } else {
-                self.send_files(chat, files);
-            }
+            self.send_files(chat, files, once);
             self.focus_composer = true;
         } else if cancel {
             self.attach = None;
@@ -9640,7 +9814,8 @@ impl App {
                 let ch = self.store.chats.get(c)?;
                 let m = &ch.messages[ch.find(id)?];
                 let proto = m.media.as_ref().map(|md| md.proto.clone()).unwrap_or_else(|| m.raw.clone());
-                if m.waiting {
+                // (view once can't be forwarded: it would go on as its caption alone)
+                if m.waiting || m.once {
                     return None;
                 }
                 if proto.is_empty() && m.text.is_empty() && !(self.demo && m.media.is_some()) {
@@ -10422,7 +10597,9 @@ impl App {
         let Some(c) = self.store.chats.get(chat) else { return };
         let Some(m) = c.find(id).map(|i| c.messages[i].clone()) else { return };
         let is_group = c.is_group();
-        let voice = matches!(m.kind, Kind::Voice);
+        // played, for a voice message; opened, for a view-once one
+        let voice = matches!(m.kind, Kind::Voice) || m.once;
+        let (played_l, played_by) = if m.once { ("Opened", "Opened by") } else { ("Played", "Played by") };
         let today = Local::now().date_naive();
         let when = |ts: i64| -> String {
             let Some(t) = Local.timestamp_opt(ts, 0).single() else { return String::new() };
@@ -10478,7 +10655,7 @@ impl App {
                     None => "—".to_string(),
                 };
                 if voice {
-                    row(ui, "Played", "✓✓", pal.tick_read, &known(played, m.status >= Status::Played));
+                    row(ui, played_l, "✓✓", pal.tick_read, &known(played, m.status >= Status::Played));
                 }
                 row(ui, "Read", "✓✓", pal.tick_read, &known(read, m.status >= Status::Read));
                 row(ui, "Delivered", "✓✓", pal.dim, &known(got, m.status >= Status::Delivered));
@@ -10486,7 +10663,7 @@ impl App {
                 // a list per stage: who played (voice), read, or only got it so far
                 let mut sections: Vec<(&str, &str, Color32, Vec<(String, i64)>)> = vec![];
                 if voice {
-                    sections.push(("Played by", "✓✓", pal.tick_read, m.seen.iter().filter(|s| s.played > 0).map(|s| (s.who.clone(), s.played)).collect()));
+                    sections.push((played_by, "✓✓", pal.tick_read, m.seen.iter().filter(|s| s.played > 0).map(|s| (s.who.clone(), s.played)).collect()));
                 }
                 let read: Vec<(String, i64)> = m.seen.iter().filter(|s| s.read > 0 && !(voice && s.played > 0)).map(|s| (s.who.clone(), s.read)).collect();
                 sections.push(("Read by", "✓✓", pal.tick_read, read));
@@ -11331,8 +11508,9 @@ impl crate::backend::App for App {
         let want = self.unfocused_since.is_none_or(|t| t.elapsed() < Duration::from_secs(ONLINE_GRACE));
         if want != self.online {
             self.online = want;
+            let watch = if want { self.presence_watch() } else { vec![] };
             if let Some(conn) = &self.conn {
-                conn.set_online(want);
+                conn.set_online(want, watch);
             }
         }
         if let Some(t) = self.unfocused_since.filter(|_| self.online) {
@@ -11370,7 +11548,7 @@ impl crate::backend::App for App {
                         a.tex = tex;
                     }
                 }
-                _ => self.attach = Some(Attach { chat, files: s.files, tex, focus: true }),
+                _ => self.attach = Some(Attach { chat, files: s.files, tex, focus: true, once: false }),
             }
         }
         if self.last_save.elapsed() > Duration::from_secs(8) && !self.demo {

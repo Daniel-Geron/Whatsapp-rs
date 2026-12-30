@@ -946,7 +946,19 @@ impl App {
                     ui.close();
                 }
             }
+            ui.separator();
+            ui.add(egui::Label::new(egui::RichText::new("If you don't share your last seen and online, you won't see other people's either.").font(font(12.0)).color(pal.dim)).wrap());
         });
+        // WhatsApp's rule, said where it matters: hiding yours hides everyone's from you
+        if ls == "none" {
+            let t = if online == "all" {
+                "Your last seen is hidden, so you won't see when others were last seen."
+            } else {
+                "Your last seen and online are hidden, so you won't see when others are online or were last seen."
+            };
+            ui.add(egui::Label::new(egui::RichText::new(t).font(font(12.5)).color(pal.dim)).wrap());
+            ui.add_space(6.0);
+        }
         for (key, title) in [("profile", "Profile photo"), ("status", "About")] {
             let cur = get(key);
             let r = choice_row(ui, pal, title, privacy_label(&cur));

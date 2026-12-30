@@ -371,8 +371,9 @@ impl Conn {
         });
     }
 
-    /// Uploads a file and sends it as a photo (images) or a document.
-    pub fn send_file(&self, chat: String, id: String, path: PathBuf, caption: String, ephemeral: u32) {
+    /// Uploads a file and sends it as a photo (images) or a document. `once`: a photo or video
+    /// they can open only once.
+    pub fn send_file(&self, chat: String, id: String, path: PathBuf, caption: String, ephemeral: u32, once: bool) {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
         let wake = self.wake.clone();
@@ -380,6 +381,7 @@ impl Conn {
         self.rt.spawn(async move {
             let r: Result<(), String> = async {
                 let msg = media_message(&client, &path, &caption, &tx).await?;
+                let msg = if once { view_once(msg) } else { msg };
                 // let the UI show the real media message (thumbnail, file name) right away
                 if let Some(Item::New(mut local)) = convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
                     local.status = Status::Pending;
@@ -529,14 +531,21 @@ impl Conn {
         });
     }
 
-    /// Shows you as online (window in front) or offline to your contacts and phone.
-    pub fn set_online(&self, on: bool) {
+    /// Shows you as online (window in front) or offline to your contacts and phone. Coming
+    /// online asks again whether the people in `watch` are online: WhatsApp only tells a device
+    /// that shows as online, so what came in while you were away is missing.
+    pub fn set_online(&self, on: bool, watch: Vec<String>) {
         WANT_ONLINE.store(on, Ordering::Relaxed);
         let Some(client) = self.client() else { return };
         self.rt.spawn(async move {
             let r = if on { client.presence().set_available().await } else { client.presence().set_unavailable().await };
             if let Err(e) = r {
                 log::warn!("presence: {e}");
+            }
+            if on {
+                for chat in watch {
+                    watch_presence(&client, &chat).await;
+                }
             }
         });
     }
@@ -665,13 +674,7 @@ impl Conn {
 
     pub fn subscribe_presence(&self, chat: String) {
         let Some(client) = self.client() else { return };
-        self.rt.spawn(async move {
-            if let Ok(j) = chat.parse::<Jid>() {
-                if !j.is_group() {
-                    let _ = client.presence().subscribe(j).await;
-                }
-            }
-        });
+        self.rt.spawn(async move { watch_presence(&client, &chat).await });
     }
 
     /// Downloads a media message. `open_after` saves it to Downloads, otherwise the bytes come
@@ -1437,6 +1440,24 @@ async fn media_message(client: &Client, path: &std::path::Path, caption: &str, t
     Ok(msg)
 }
 
+/// A photo or video as view once: marked inside and wrapped, as WhatsApp's own apps do, so
+/// older and newer apps alike open it only once (the library adds the `view_once` stanza
+/// marker from this). Anything else is sent as it is.
+fn view_once(mut m: wa::Message) -> wa::Message {
+    if let Some(i) = m.image_message.as_option_mut() {
+        i.view_once = Some(true);
+    } else if let Some(v) = m.video_message.as_option_mut() {
+        v.view_once = Some(true);
+    } else {
+        return m;
+    }
+    let mut f = wa::message::FutureProofMessage::default();
+    f.message = Some(m).into();
+    let mut outer = wa::Message::default();
+    outer.view_once_message_v2 = Some(f).into();
+    outer
+}
+
 /// Posts a status to the people your status privacy (synced from the phone) allows. If it
 /// isn't known yet, or is a list this client can't apply, nothing is posted: better than
 /// showing it to someone you excluded.
@@ -1648,6 +1669,25 @@ fn read_groups(chat: &str, ids: Vec<(String, String, String)>) -> Vec<((String, 
     out
 }
 
+/// Asks WhatsApp to say when this person is online. Under their number and, when it's known,
+/// their private ID (LID) too: since WhatsApp moved to LIDs, many people's online status comes
+/// only to a subscription by LID (which is what WhatsApp Web uses for them).
+async fn watch_presence(client: &Client, chat: &str) {
+    let Ok(j) = chat.parse::<Jid>() else { return };
+    if j.is_group() || chat.ends_with("@broadcast") || chat.ends_with("@newsletter") {
+        return;
+    }
+    if let Err(e) = client.presence().subscribe(j.clone()).await {
+        log::warn!("presence subscribe: {e}");
+    }
+    if let Ok(Some(e)) = client.get_lid_pn_entry(&j).await {
+        let other = if chat.ends_with("@lid") { format!("{}@s.whatsapp.net", e.phone_number) } else { format!("{}@lid", e.lid) };
+        if let Ok(o) = other.parse::<Jid>() {
+            let _ = client.presence().subscribe(o).await;
+        }
+    }
+}
+
 /// Tells the app a LID's phone number when the library knows it, so a receipt, reaction or
 /// read mark addressed to the LID lands in the phone-number chat, not a new empty one.
 async fn learn_lid(client: &Client, jid: &Jid, emit: &impl Fn(Net)) {
@@ -1785,16 +1825,25 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
                 return;
             }
             let once = u.unavailable_type == whatsapp_rust::types::events::UnavailableType::ViewOnce;
+            // a view-once one says what it is (photo, video, voice message), as on the phone
+            let kind = match u.info.media_type.as_ref().map(|t| t.as_str()) {
+                _ if !once => Kind::Other,
+                Some("image" | "instant_image") => Kind::Image,
+                Some("video" | "gif" | "ptv") => Kind::Video,
+                Some("ptt" | "audio") => Kind::Voice,
+                _ => Kind::Other,
+            };
             let msg = Msg {
                 id: u.info.id.to_string(),
                 from_me: src.is_from_me,
                 sender: if src.is_from_me { String::new() } else { jid_str(&src.sender) },
                 push_name: u.info.push_name.to_string(),
                 ts: u.info.timestamp.as_secs(),
-                kind: Kind::Other,
-                text: if once { "👁 View once message. Open WhatsApp on your phone to see it." } else { "⏳ Waiting for this message. This may take a while." }.into(),
+                kind,
+                text: if once { String::new() } else { "⏳ Waiting for this message. This may take a while.".into() },
                 status: if src.is_from_me { Status::Sent } else { Status::Delivered },
                 waiting: !once,
+                once,
                 ..Default::default()
             };
             emit(Net::Items { items: vec![(chat, Item::New(msg))], live: true });
@@ -1842,6 +1891,8 @@ async fn handle_event(ev: Arc<Event>, client: Arc<Client>, emit: impl Fn(Net) + 
             }
         }
         Event::Presence(p) => {
+            // often from the LID: the app needs its number to show it in the chat
+            learn_lid(&client, &p.from, &emit).await;
             let online = matches!(p.status, PresenceStatus::Available);
             emit(Net::Presence { who: jid_str(&p.from), online, last_seen: p.last_seen.map(|t| t.as_secs()) });
         }
@@ -2256,7 +2307,16 @@ fn association(msg: &wa::Message) -> Option<(wa::message_association::Associatio
 /// Turns a decrypted message into something the store understands.
 pub fn convert(msg: &wa::Message, id: String, from_me: bool, sender: String, push_name: String, ts: i64) -> Option<Item> {
     use wa::message_association::AssociationType as A;
-    let item = convert_plain(msg, id, from_me, sender, push_name, ts)?;
+    let mut item = convert_plain(msg, id, from_me, sender, push_name, ts)?;
+    // view once: only the kind is kept, nothing to show it or fetch it with (on WhatsApp Web
+    // too it opens only on the phone, and yours can't be opened again)
+    if let Item::New(m) = &mut item {
+        if m.media.is_some() && msg.is_view_once() {
+            m.once = true;
+            m.media = None;
+            m.link = None;
+        }
+    }
     match (item, association(msg)) {
         (Item::New(m), Some((A::HD_VIDEO_DUAL_UPLOAD | A::HD_IMAGE_DUAL_UPLOAD, target))) if m.media.is_some() => Some(Item::Hd { target, msg: Box::new(m) }),
         // the same video again in a format not every PC can play; the first one stays
@@ -2653,6 +2713,39 @@ mod tests {
             Some(Item::New(m)) => Some((m.kind, m.text)),
             _ => None,
         }
+    }
+
+    #[test]
+    fn view_once_goes_out_marked_and_keeps_nothing_here() {
+        let mut im = wa::message::ImageMessage::default();
+        im.caption = Some("just for you".into());
+        im.jpeg_thumbnail = Some(vec![1, 2, 3]);
+        let mut m = wa::Message::default();
+        m.image_message = MessageField::some(im);
+        let out = view_once(m);
+        assert!(out.is_view_once());
+        let inner = out.view_once_message_v2.as_option().and_then(|f| f.message.as_option()).expect("wrapped");
+        assert_eq!(inner.image_message.as_option().and_then(|i| i.view_once), Some(true));
+        // ours, as the app shows it: "Photo" with the ①, no picture to show or keys to fetch it
+        let Some(Item::New(local)) = convert(&out, "X".into(), true, String::new(), String::new(), 1) else { panic!("not a message") };
+        assert!(local.once && local.media.is_none());
+        assert_eq!(local.kind, Kind::Image);
+        assert_eq!(local.preview(), "View once photo");
+        assert_eq!(local.once_label(false), "Photo");
+        let opened = Msg { status: Status::Played, ..local };
+        assert_eq!((opened.preview().as_str(), opened.once_label(false)), ("View once photo · Opened", "Opened"));
+        // a video too; a file can't be view once and goes as it is
+        let mut v = wa::Message::default();
+        v.video_message = MessageField::some(wa::message::VideoMessage::default());
+        assert_eq!(text_of(&view_once(v)).map(|t| t.0), Some(Kind::Video));
+        let mut d = wa::Message::default();
+        d.document_message = MessageField::some(wa::message::DocumentMessage::default());
+        assert!(!view_once(d).is_view_once());
+        // an ordinary photo is untouched
+        let mut p = wa::Message::default();
+        p.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let Some(Item::New(plain)) = convert(&p, "Y".into(), false, "a@s.whatsapp.net".into(), String::new(), 1) else { panic!() };
+        assert!(!plain.once && plain.media.is_some());
     }
 
     #[test]

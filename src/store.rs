@@ -161,6 +161,11 @@ pub struct Msg {
     /// Your messages: who got, read and played them, and when (for *Message info*).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<Seen>,
+    /// A view-once photo, video or voice message. Nothing of it is kept here (no picture, no
+    /// keys to fetch it), so it shows as "Photo" with a ① and can't be opened, as on WhatsApp
+    /// Web. `status` Played means it was opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 /// When one person got, read and played a message of yours (Unix seconds, 0 = not yet).
@@ -278,6 +283,10 @@ impl Msg {
         if self.revoked {
             return if self.from_me { "You deleted this message".into() } else { "This message was deleted".into() };
         }
+        // (a view-once caption shows only with the photo, so not here)
+        if self.once {
+            return self.once_label(true).into();
+        }
         let label = match self.kind {
             Kind::Image => "📷 Photo",
             Kind::Video => "🎥 Video",
@@ -308,6 +317,27 @@ impl Msg {
                 }
             }
             (false, false) => format!("{} {}", label.split(' ').next().unwrap_or(""), text),
+        }
+    }
+
+    /// What a view-once message says: "Photo" in its bubble (beside the ①) and "Opened" once
+    /// it was opened; where there's no ① (`long`), "View once photo" and "View once photo ·
+    /// Opened".
+    pub fn once_label(&self, long: bool) -> &'static str {
+        let opened = self.status >= Status::Played;
+        match (self.kind, long, opened) {
+            (_, false, true) => "Opened",
+            (Kind::Video | Kind::Gif, false, _) => "Video",
+            (Kind::Video | Kind::Gif, true, false) => "View once video",
+            (Kind::Video | Kind::Gif, true, true) => "View once video · Opened",
+            (Kind::Voice | Kind::Audio, false, _) => "Voice message",
+            (Kind::Voice | Kind::Audio, true, false) => "View once voice message",
+            (Kind::Voice | Kind::Audio, true, true) => "View once voice message · Opened",
+            (Kind::Image, false, _) => "Photo",
+            (Kind::Image, true, false) => "View once photo",
+            (Kind::Image, true, true) => "View once photo · Opened",
+            (_, _, false) => "View once message",
+            (_, true, true) => "View once message · Opened",
         }
     }
 }

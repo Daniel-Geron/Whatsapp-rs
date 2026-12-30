@@ -66,6 +66,12 @@ pub fn store() -> Store {
     let mut m = mk(false, dana, day + 2800, "Perfect 👍");
     m.reactions.push(("me".into(), "❤️".into()));
     c.upsert(m);
+    // a view-once photo of yours that she has opened (made by hand: `mk` would renumber the rest)
+    let mut once = Msg { id: "DEMOONCE1".into(), from_me: true, ts: now - day - 2700, kind: Kind::Image, status: Status::Played, once: true, ..Default::default() };
+    for (st, ago) in [(Status::Delivered, day + 2695), (Status::Read, day + 2600), (Status::Played, day + 2590)] {
+        once.note_seen(dana, st, now - ago);
+    }
+    c.upsert(once);
     let mut photo = mk(false, dana, 4000, "Look at this view from the hike");
     photo.kind = Kind::Image;
     photo.media = Some(Media { thumb: gradient_jpeg(320, 240, [135, 206, 235], [255, 160, 122]), w: 1600, h: 1200, ..Default::default() });
@@ -153,6 +159,10 @@ pub fn store() -> Store {
     v.kind = Kind::Voice;
     v.media = Some(Media { seconds: 6, waveform: voice(6).waveform(64), ..Default::default() });
     c.upsert(v);
+    // stickers you sent (the picker's Recent; one is also a favorite)
+    for (n, (hash, ago)) in [("demo-0", 3 * day), ("demo-2", 3 * day - 60)].into_iter().enumerate() {
+        c.upsert(Msg { id: format!("DEMOSTK{n}"), from_me: true, ts: now - ago, kind: Kind::Sticker, status: Status::Read, media: Some(Media { hash: hash.into(), w: 512, h: 512, ..Default::default() }), ..Default::default() });
+    }
     s.chats.insert(s.me.clone(), c);
 
     // Muted work group
@@ -191,6 +201,8 @@ pub fn store() -> Store {
     let mut m = mk(true, "", 3 * day - 300, "Yes, left a few comments. Looks good overall");
     m.status = Status::Delivered;
     c.upsert(m);
+    // a view-once photo from him, still to be opened (on the phone)
+    c.upsert(Msg { id: "DEMOONCE2".into(), sender: alex.into(), ts: now - 3 * day + 360, kind: Kind::Image, status: Status::Delivered, once: true, ..Default::default() });
     let mut l = mk(false, alex, 2 * day, "This talk explains the borrow checker really well https://www.youtube.com/watch?v=rust-talk");
     l.link = Some(crate::store::LinkPreview {
         url: "https://www.youtube.com/watch?v=rust-talk".into(),

@@ -373,6 +373,7 @@ pub fn headless<A: App>(make: impl FnOnce(&egui::Context) -> A, dir: &std::path:
             ..Default::default()
         };
         script.feed(&mut raw.events);
+        raw.dropped_files = script.drop.drain(..).map(|p| std::sync::Arc::new(TestDrop(p)) as std::sync::Arc<dyn egui::DroppedFile + Send + Sync>).collect();
         let mut full = ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
@@ -416,15 +417,31 @@ pub fn headless<A: App>(make: impl FnOnce(&egui::Context) -> A, dir: &std::path:
     app.on_exit();
 }
 
+/// A file a test drops on the window (`f:path`).
+#[derive(Debug)]
+struct TestDrop(std::path::PathBuf);
+
+impl egui::DroppedFile for TestDrop {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
 /// A test's steps, `seconds:step` separated by `;` (or lines in a file). Steps: `c:x,y` click,
 /// `r:x,y` right click, `2:x,y` double click, `m:x,y` move, `w:dy` wheel (points), `d:x,y` /
 /// `u:x,y` press / let go (drags), `k:Key` or `k:ctrl+shift+Key` key press, `t:text` typing,
-/// `p:text` paste, `s:name` picture, `q` quit. Times count from the start.
+/// `p:text` paste, `f:path` a file dropped on the window, `s:name` picture, `q` quit. Times
+/// count from the start.
 #[derive(Default)]
 struct Script {
     steps: std::collections::VecDeque<(f64, String)>,
     start: Option<Instant>,
     release: Vec<egui::Event>,
+    drop: Vec<std::path::PathBuf>,
     shot: Option<String>,
     quit: bool,
 }
@@ -520,6 +537,7 @@ impl Script {
             }
             "t" => ev.push(Event::Text(arg.to_string())),
             "p" => ev.push(Event::Paste(arg.replace("\\n", "\n"))),
+            "f" => self.drop.push(std::path::PathBuf::from(arg)),
             "s" => self.shot = Some(arg.to_string()),
             "q" => self.quit = true,
             _ => eprintln!("unknown step: {step}"),
