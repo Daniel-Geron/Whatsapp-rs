@@ -664,7 +664,7 @@ impl App {
             ui.add_space(6.0);
             for (ic, title, sub, page) in [
                 ("\u{E72E}", "Privacy", "Last seen, read receipts, blocked contacts", Some(Page::Privacy)),
-                ("\u{E8BD}", "Chats", "Theme, text size, Enter is send", Some(Page::Chats)),
+                ("\u{E8BD}", "Chats", "Theme, text size, Enter is send, online dots", Some(Page::Chats)),
                 ("\u{EA8F}", "Notifications", "Messages, previews, sounds", Some(Page::Notifications)),
                 ("\u{E765}", "Keyboard shortcuts", "Quick actions", None),
                 ("\u{E9CE}", "Help", "Version, report a problem", Some(Page::Help)),
@@ -849,6 +849,7 @@ impl App {
         }
         section_title(ui, pal, "Chat settings");
         changed |= switch_row(ui, pal, "Enter is send", "Enter sends your message (Shift+Enter: a new line). Off: Enter adds a line and Ctrl+Enter sends", &mut self.settings.enter_sends);
+        changed |= switch_row(ui, pal, "Online dots", "Green dots in the chat list on people who are online. Open chats still say online at the top", &mut self.settings.online_dots);
         // voice messages and videos
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
         ui.painter().text(pos2(r.left() + 28.0, r.top() + 18.0), Align2::LEFT_CENTER, "Voice messages and videos", font(15.5), pal.text);

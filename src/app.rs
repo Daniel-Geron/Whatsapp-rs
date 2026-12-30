@@ -772,6 +772,10 @@ struct Settings {
     /// Enter sends (Shift+Enter: new line); off: Enter is a new line, Ctrl+Enter sends.
     #[serde(default = "yes")]
     enter_sends: bool,
+    /// A green dot on the photos in the chat list of people who are online. ("online" at the top
+    /// of an open chat shows either way.)
+    #[serde(default = "yes")]
+    online_dots: bool,
 }
 
 /// Scrolling with the middle mouse button, as in a browser: click the wheel and move the
@@ -897,7 +901,7 @@ impl Settings {
         let mut s: Settings = std::fs::read(Self::path())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or(Settings { notifications: true, media_volume: 1.0, zoom: 1.0, previews: true, reaction_alerts: true, enter_sends: true, ..Default::default() });
+            .unwrap_or(Settings { notifications: true, media_volume: 1.0, zoom: 1.0, previews: true, reaction_alerts: true, enter_sends: true, online_dots: true, ..Default::default() });
         if s.custom.is_empty() && !s.sound.is_empty() && !s.sound.starts_with("preset:") {
             s.custom = s.sound.clone();
         }
@@ -4474,7 +4478,7 @@ impl App {
 
         let av = Rect::from_center_size(pos2(inner.left() + 8.0 + 25.0, r.center().y), vec2(49.0, 49.0));
         self.draw_avatar(ui, av, id, &name);
-        if !is_group && self.presence.get(id).is_some_and(|p| p.0) {
+        if self.settings.online_dots && !is_group && self.presence.get(id).is_some_and(|p| p.0) {
             let dot = av.right_bottom() - vec2(6.0, 6.0);
             ui.painter().circle_filled(dot, 7.0, if sel_t > 0.5 { pal.selected } else { pal.panel });
             ui.painter().circle_filled(dot, 5.0, theme::hex(0x25d366));
