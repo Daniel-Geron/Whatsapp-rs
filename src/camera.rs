@@ -100,11 +100,67 @@ impl Camera {
     }
 }
 
+impl Camera {
+    /// The webcam for a photo (Attach → Camera): a bigger picture and nothing encoded. The
+    /// preview is mirrored, as for calls; the photo itself isn't (see `app.rs`).
+    pub fn photo(wake: Wake) -> Result<Camera, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let preview: Shared = Arc::default();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (s, p) = (stop.clone(), preview.clone());
+        mf_thread("photo-camera", move || {
+            if let Err(e) = unsafe { photo_capture(&s, &p, &ready_tx, &wake) } {
+                log::warn!("camera: {e}");
+                let _ = ready_tx.send(Err(e));
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        ready_rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "The camera didn't answer.".to_string())??;
+        Ok(Camera { stop, preview })
+    }
+}
+
+unsafe fn photo_capture(stop: &AtomicBool, preview: &Shared, ready: &std::sync::mpsc::Sender<Result<(), String>>, wake: &Wake) -> Result<(), String> {
+    unsafe {
+        let test = std::env::var_os("WRS_TEST_CAMERA").is_some() || crate::sys::headless();
+        let webcam = if test { None } else { Some(open_webcam(1280)?) };
+        let (w, h, stride) = webcam.as_ref().map_or((640, 480, 640), |c| (c.w, c.h, c.stride));
+        let _ = ready.send(Ok(()));
+        let start = Instant::now();
+        let (mut last, mut n) = (-1.0f64, 0u64);
+        let mut packed = vec![];
+        while !stop.load(Ordering::Relaxed) {
+            let t = match &webcam {
+                Some(c) => {
+                    let Some(t) = c.read(&mut packed)? else { continue };
+                    t
+                }
+                None => {
+                    let due = Duration::from_secs_f64(n as f64 / FPS as f64);
+                    if let Some(wait) = due.checked_sub(start.elapsed()) {
+                        std::thread::sleep(wait);
+                    }
+                    test_picture(&mut packed, w, h, n);
+                    n += 1;
+                    start.elapsed().as_secs_f64()
+                }
+            };
+            // a picture to look at, not a video: 20 a second is plenty
+            if t - last < 0.045 {
+                continue;
+            }
+            last = t;
+            put(preview, nv12_to_image(&tight_nv12(&packed, w, h, stride), w, h, w, 0, true), wake);
+        }
+        Ok(())
+    }
+}
+
 unsafe fn capture(stop: &AtomicBool, preview: &Shared, tx: &async_channel::Sender<Vec<u8>>, ready: &std::sync::mpsc::Sender<Result<(), String>>, wake: &Wake) -> Result<(), String> {
     unsafe {
         // (the window-less test mode never turns the real webcam on)
         let test = std::env::var_os("WRS_TEST_CAMERA").is_some() || crate::sys::headless();
-        let webcam = if test { None } else { Some(open_webcam()?) };
+        let webcam = if test { None } else { Some(open_webcam(640)?) };
         let (w, h, stride) = webcam.as_ref().map_or((640, 480, 640), |c| (c.w, c.h, c.stride));
         let mut enc = Encoder::new(w, h).map_err(|e| format!("Windows' video encoder isn't available here ({e})."))?;
         let _ = ready.send(Ok(()));
@@ -211,7 +267,8 @@ fn pack(a: u32, b: u32) -> u64 {
     ((a as u64) << 32) | b as u64
 }
 
-unsafe fn open_webcam() -> Result<Webcam, String> {
+/// The first camera, giving NV12 `tw` pixels wide (in the camera's own shape).
+unsafe fn open_webcam(tw: u32) -> Result<Webcam, String> {
     use windows::Win32::System::Com::CoTaskMemFree;
     unsafe {
         let blocked = |e: windows::core::Error| {
@@ -242,12 +299,20 @@ unsafe fn open_webcam() -> Result<Webcam, String> {
         ra.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(blocked)?;
         let reader = MFCreateSourceReaderFromMediaSource(&source, &ra).map_err(blocked)?;
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        // the camera's biggest picture decides its shape (and how big a photo can be)
         let native = reader.GetNativeMediaType(stream, 0).map_err(blocked)?;
-        let size = native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(pack(640, 480));
+        let mut size = native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(pack(640, 480));
+        for i in 1..64 {
+            let Ok(t) = reader.GetNativeMediaType(stream, i) else { break };
+            if let Ok(s) = t.GetUINT64(&MF_MT_FRAME_SIZE) {
+                if (s >> 32) * (s & 0xffff_ffff) > (size >> 32) * (size & 0xffff_ffff) {
+                    size = s;
+                }
+            }
+        }
         let (nw, nh) = (((size >> 32) as u32).max(2), (size as u32).max(2));
-        // 640 wide, the camera's shape
-        let tw = 640u32;
-        let th = ((tw as f32 * nh as f32 / nw as f32 / 2.0).round() as u32 * 2).clamp(240, 640);
+        let tw = tw.min(nw.max(320));
+        let th = ((tw as f32 * nh as f32 / nw as f32 / 2.0).round() as u32 * 2).clamp(240, tw);
         let want = MFCreateMediaType().map_err(blocked)?;
         want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(blocked)?;
         want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(blocked)?;

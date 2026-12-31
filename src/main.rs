@@ -17,6 +17,7 @@ mod links;
 mod media;
 mod motion;
 mod net;
+mod place;
 mod raster;
 mod sounds;
 mod store;

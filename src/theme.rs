@@ -54,6 +54,11 @@ pub mod icon {
     pub const PHONE: &str = "\u{E717}";
     pub const HANGUP: &str = "\u{E778}";
     pub const LOCK: &str = "\u{E72E}";
+    pub const CAMERA: &str = "\u{E722}";
+    pub const AUDIO: &str = "\u{E8D6}";
+    pub const MAP_PIN: &str = "\u{ECAF}";
+    pub const CALENDAR: &str = "\u{E787}";
+    pub const TARGET: &str = "\u{E81D}";
 }
 
 #[derive(Clone, Copy)]

@@ -108,6 +108,11 @@ pub fn pick_media(owner: usize) -> Vec<std::path::PathBuf> {
     )
 }
 
+/// Picks music and other audio to send.
+pub fn pick_audio(owner: usize) -> Vec<std::path::PathBuf> {
+    open_dialog(owner, "Send audio", "Audio\0*.mp3;*.m4a;*.aac;*.ogg;*.opus;*.amr;*.wav;*.flac;*.wma\0All files\0*.*\0\0", true)
+}
+
 /// Picks one picture (for a profile or group photo).
 pub fn pick_photo(owner: usize) -> Option<std::path::PathBuf> {
     open_dialog(owner, "Choose a photo", "Photos\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0All files\0*.*\0\0", false).into_iter().next()

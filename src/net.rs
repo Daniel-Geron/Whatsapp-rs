@@ -373,15 +373,15 @@ impl Conn {
 
     /// Uploads a file and sends it as a photo (images) or a document. `once`: a photo or video
     /// they can open only once.
-    pub fn send_file(&self, chat: String, id: String, path: PathBuf, caption: String, ephemeral: u32, once: bool) {
+    pub fn send_file(&self, chat: String, id: String, path: PathBuf, caption: String, ephemeral: u32, how: SendAs) {
         let Some(client) = self.client() else { return };
         let tx = self.tx.clone();
         let wake = self.wake.clone();
         let contacts = self.status_contacts.lock().unwrap().clone();
         self.rt.spawn(async move {
             let r: Result<(), String> = async {
-                let msg = media_message(&client, &path, &caption, &tx).await?;
-                let msg = if once { view_once(msg) } else { msg };
+                let msg = media_message(&client, &path, &caption, &tx, how == SendAs::Document).await?;
+                let msg = if how == SendAs::Once { view_once(msg) } else { msg };
                 // let the UI show the real media message (thumbnail, file name) right away
                 if let Some(Item::New(mut local)) = convert(&msg, id.clone(), true, String::new(), String::new(), now()) {
                     local.status = Status::Pending;
@@ -1098,6 +1098,38 @@ impl Conn {
         });
     }
 
+    /// Creates an event in the chat (people answer Going / Maybe / Not going on their phones).
+    pub fn create_event(&self, chat: String, ev: NewEvent) {
+        let Some(client) = self.client() else { return };
+        let tx = self.tx.clone();
+        let wake = self.wake.clone();
+        self.rt.spawn(async move {
+            let r: Result<(), String> = async {
+                let cj = chat.parse::<Jid>().map_err(|e| e.to_string())?;
+                let params = whatsapp_rust::EventCreationParams::builder()
+                    .name(ev.name.trim().to_string())
+                    .maybe_description(Some(ev.description.trim().to_string()).filter(|d| !d.is_empty()))
+                    .start_time(ev.start)
+                    .maybe_end_time(ev.end)
+                    .maybe_location(ev.location())
+                    .extra_guests_allowed(false)
+                    .build();
+                let created = client.events().create(cj, params).await.map_err(|e| e.to_string())?;
+                let (res, _, _) = created.into_parts();
+                if let Some(Item::New(mut m)) = convert(&ev.message(), res.message_id.to_string(), true, String::new(), String::new(), now()) {
+                    m.status = Status::Sent;
+                    let _ = tx.send(Net::Items { items: vec![(chat.clone(), Item::New(m))], live: false });
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(e) = r {
+                let _ = tx.send(Net::Error(format!("Couldn't create the event: {e}")));
+            }
+            wake();
+        });
+    }
+
     /// Downloads a voice / audio message (kept in the audio cache) and decodes it.
     pub fn fetch_audio(&self, chat: String, id: String, proto: Vec<u8>) {
         let Some(client) = self.client() else { return };
@@ -1357,16 +1389,22 @@ impl Conn {
 
 /// The message for a file: an MP4 video WhatsApp can play, a photo, or else a document;
 /// uploaded first.
-async fn media_message(client: &Client, path: &std::path::Path, caption: &str, tx: &Sender<Net>) -> Result<wa::Message, String> {
+/// Builds the message for a file: a photo, video or audio WhatsApp's apps can show or play goes
+/// as one, anything else (or everything, with `doc`: Attach → Document) as a file.
+async fn media_message(client: &Client, path: &std::path::Path, caption: &str, tx: &Sender<Net>, doc: bool) -> Result<wa::Message, String> {
     let caption = caption.to_string();
     let data = std::fs::read(&path).map_err(|e| e.to_string())?;
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mime = mime_for(&name);
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     let is_video_file = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "3gp");
-    let video = matches!(ext.as_str(), "mp4" | "m4v" | "mov").then(|| crate::media::mp4_info(&data)).flatten().filter(|v| v.playable);
-    if is_video_file && video.is_none() {
+    let video = (!doc && matches!(ext.as_str(), "mp4" | "m4v" | "mov")).then(|| crate::media::mp4_info(&data)).flatten().filter(|v| v.playable);
+    if is_video_file && video.is_none() && !doc {
         let _ = tx.send(Net::Error(format!("Sent \"{name}\" as a file: WhatsApp only plays MP4 videos in H.264.")));
+    }
+    let audio = (!doc).then(|| crate::media::audio_mime(&ext, &data)).flatten();
+    if !doc && audio.is_none() && crate::media::is_audio_name(&name) {
+        let _ = tx.send(Net::Error(format!("Sent \"{name}\" as a file: WhatsApp plays MP3, M4A, AAC and Opus audio.")));
     }
     let msg = if let Some(v) = video {
         let thumb = crate::media::video_thumbnail(path);
@@ -1392,7 +1430,25 @@ async fn media_message(client: &Client, path: &std::path::Path, caption: &str, t
         let mut m = wa::Message::default();
         m.video_message = MessageField::some(vm);
         m
-    } else if mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml" {
+    } else if let Some(am) = audio {
+        // music and other recordings (not a voice message: no waveform, played as a file)
+        let seconds = crate::audio::decode(&data).ok().map(|p| p.seconds().round() as u32).filter(|s| *s > 0);
+        let up = upload(&client, data, MediaType::Audio).await?;
+        let mut a = wa::message::AudioMessage::default();
+        a.url = Some(up.url);
+        a.direct_path = Some(up.direct_path);
+        a.media_key = Some(up.media_key.to_vec());
+        a.file_enc_sha256 = Some(up.file_enc_sha256.to_vec());
+        a.file_sha256 = Some(up.file_sha256.to_vec());
+        a.file_length = Some(up.file_length);
+        a.media_key_timestamp = Some(up.media_key_timestamp);
+        a.mimetype = Some(am.into());
+        a.seconds = seconds;
+        a.ptt = Some(false);
+        let mut m = wa::Message::default();
+        m.audio_message = MessageField::some(a);
+        m
+    } else if !doc && mime.starts_with("image/") && mime != "image/gif" && mime != "image/svg+xml" {
         let (w, h, thumb) = crate::media::thumbnail(&data).unwrap_or((0, 0, vec![]));
         let up = upload(&client, data, MediaType::Image).await?;
         let mut im = wa::message::ImageMessage::default();
@@ -1438,6 +1494,74 @@ async fn media_message(client: &Client, path: &std::path::Path, caption: &str, t
         m
     };
     Ok(msg)
+}
+
+/// How a file goes out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SendAs {
+    /// A photo, video or audio as one, anything else as a file.
+    #[default]
+    Auto,
+    /// A photo or video as view once (the ① button).
+    Once,
+    /// As a file, whatever it is (Attach → Document): a photo keeps its full quality.
+    Document,
+}
+
+/// A place to send (Attach → Location), with its little map.
+pub fn location_message(p: &crate::place::Place, thumb: Vec<u8>) -> wa::Message {
+    let mut l = wa::message::LocationMessage::default();
+    l.degrees_latitude = Some(p.lat);
+    l.degrees_longitude = Some(p.lon);
+    if !p.name.trim().is_empty() {
+        l.name = Some(p.name.trim().to_string());
+    }
+    if !p.address.trim().is_empty() {
+        l.address = Some(p.address.trim().to_string());
+    }
+    if p.accuracy > 0.0 {
+        l.accuracy_in_meters = Some(p.accuracy.round() as u32);
+    }
+    if !thumb.is_empty() {
+        l.jpeg_thumbnail = Some(thumb);
+    }
+    let mut m = wa::Message::default();
+    m.location_message = MessageField::some(l);
+    m
+}
+
+/// An event to create (Attach → Event). Times are unix seconds.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewEvent {
+    pub name: String,
+    pub description: String,
+    pub start: i64,
+    pub end: Option<i64>,
+    pub place: String,
+}
+
+impl NewEvent {
+    fn location(&self) -> Option<wa::message::LocationMessage> {
+        (!self.place.trim().is_empty()).then(|| {
+            let mut l = wa::message::LocationMessage::default();
+            l.name = Some(self.place.trim().to_string());
+            l
+        })
+    }
+
+    /// The message as it shows here (the library builds the one that goes out from the same fields).
+    pub fn message(&self) -> wa::Message {
+        let mut e = wa::message::EventMessage::default();
+        e.name = Some(self.name.trim().to_string());
+        e.description = Some(self.description.trim().to_string()).filter(|d| !d.is_empty());
+        e.start_time = Some(self.start);
+        e.end_time = self.end;
+        e.location = self.location().into();
+        e.extra_guests_allowed = Some(false);
+        let mut m = wa::Message::default();
+        m.event_message = MessageField::some(e);
+        m
+    }
 }
 
 /// A photo or video as view once: marked inside and wrapped, as WhatsApp's own apps do, so
@@ -2519,7 +2643,12 @@ fn convert_plain(msg: &wa::Message, id: String, from_me: bool, sender: String, p
             t.push_str(&local_time(s));
             if let Some(end) = e.end_time.filter(|e| *e > s) {
                 t.push_str(" – ");
-                t.push_str(&local_time(end));
+                // the same day: just the time it ends
+                let day = |x: i64| local_time(x).rsplit_once(", ").map(|(d, _)| d.to_string());
+                match (day(s), day(end)) {
+                    (Some(a), Some(b)) if a == b => t.push_str(local_time(end).rsplit_once(", ").map_or("", |(_, h)| h)),
+                    _ => t.push_str(&local_time(end)),
+                }
             }
         }
         if let Some(l) = e.location.as_option().and_then(|l| l.name.clone()).filter(|n| !n.is_empty()) {
@@ -2713,6 +2842,40 @@ mod tests {
             Some(Item::New(m)) => Some((m.kind, m.text)),
             _ => None,
         }
+    }
+
+    #[test]
+    fn places_and_events_made_here() {
+        // a place goes with its name, address and little map, and shows as a map card
+        let p = crate::place::Place { lat: 32.0753, lon: 34.7745, name: " Dizengoff Center ".into(), address: "Tel Aviv".into(), accuracy: 0.0 };
+        let m = location_message(&p, vec![1, 2, 3]);
+        let l = m.location_message.as_option().unwrap();
+        assert_eq!((l.degrees_latitude, l.degrees_longitude), (Some(32.0753), Some(34.7745)));
+        assert_eq!(l.name.as_deref(), Some("Dizengoff Center"));
+        assert_eq!(l.jpeg_thumbnail.as_deref(), Some(&[1u8, 2, 3][..]));
+        assert_eq!(l.accuracy_in_meters, None);
+        let Some(Item::New(got)) = convert(&m, "L".into(), true, String::new(), String::new(), 1) else { panic!() };
+        assert_eq!(got.kind, Kind::Location);
+        assert!(got.cards.first().is_some_and(|c| c.map && c.title == "Dizengoff Center" && c.thumb == vec![1, 2, 3]));
+        // where you are: no name, how sure
+        let here = crate::place::Place { lat: 1.5, lon: 2.5, accuracy: 38.6, ..Default::default() };
+        let l = location_message(&here, vec![]).location_message.unwrap();
+        assert_eq!((l.name, l.accuracy_in_meters, l.jpeg_thumbnail), (None, Some(39), None));
+
+        // an event on one day shows when it ends as just the time
+        use chrono::TimeZone;
+        let start = chrono::Local.with_ymd_and_hms(2027, 1, 16, 19, 0, 0).unwrap().timestamp();
+        let ev = NewEvent { name: " Pizza night ".into(), description: String::new(), start, end: Some(start + 2 * 3600), place: "Mom's".into() };
+        let m = ev.message();
+        let e = m.event_message.as_option().unwrap();
+        assert_eq!((e.name.as_deref(), e.description.as_deref()), (Some("Pizza night"), None));
+        assert_eq!(e.location.as_option().and_then(|l| l.name.as_deref()), Some("Mom's"));
+        let (_, t) = text_of(&m).unwrap();
+        assert!(t.contains("Pizza night") && t.contains("Sat 16 Jan 2027, 19:00 – 21:00") && t.contains("Mom's"), "{t}");
+        // over two days, both dates
+        let ev = NewEvent { end: Some(start + 26 * 3600), ..ev };
+        let (_, t) = text_of(&ev.message()).unwrap();
+        assert!(t.contains("19:00 – Sun 17 Jan 2027, 21:00"), "{t}");
     }
 
     #[test]

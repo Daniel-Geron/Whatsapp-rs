@@ -425,16 +425,77 @@ pub fn webp_animated(b: &[u8]) -> bool {
 pub struct Staged {
     pub files: Vec<std::path::PathBuf>,
     pub preview: Option<egui::ColorImage>,
+    /// Picked with Attach → Document: they go as files, photos too.
+    pub doc: bool,
 }
 
-fn is_photo(p: &std::path::Path) -> bool {
+/// The audio WhatsApp's apps play as audio (by file type, and Opus inside an Ogg): the
+/// message's mimetype. Anything else goes as a file.
+pub fn audio_mime(ext: &str, data: &[u8]) -> Option<&'static str> {
+    match ext {
+        "mp3" => Some("audio/mpeg"),
+        "m4a" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "amr" => Some("audio/amr"),
+        "ogg" | "opus" if data.len() > 36 && data[..data.len().min(512)].windows(8).any(|w| w == b"OpusHead") => Some("audio/ogg; codecs=opus"),
+        _ => None,
+    }
+}
+
+/// Will this file go as audio (by its name; an Ogg is taken to be Opus)?
+pub fn sends_as_audio(path: &std::path::Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "mp3" | "m4a" | "aac" | "amr" | "ogg" | "opus")
+}
+
+/// SHA-256 in hex: how stickers are named in the sticker cache.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A sticker made from a picture (Attach → New sticker): 512×512 WebP, the whole picture
+/// fitted in with see-through margins, or with `fill` the middle of it cut square. Returns the
+/// file and what it looks like.
+pub fn make_sticker(bytes: &[u8], fill: bool) -> Result<(Vec<u8>, egui::ColorImage), String> {
+    const S: u32 = 512;
+    let img = load(bytes).ok_or("That isn't a picture this app can read.")?;
+    let img = if fill { img.resize_to_fill(S, S, image::imageops::FilterType::Lanczos3) } else { img.resize(S, S, image::imageops::FilterType::Lanczos3) };
+    let mut canvas = image::RgbaImage::new(S, S);
+    image::imageops::overlay(&mut canvas, &img.to_rgba8(), ((S - img.width()) / 2) as i64, ((S - img.height()) / 2) as i64);
+    let encode = |c: &image::RgbaImage| -> Result<Vec<u8>, String> {
+        let mut out = vec![];
+        image::codecs::webp::WebPEncoder::new_lossless(&mut out).encode(c.as_raw(), S, S, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())?;
+        Ok(out)
+    };
+    let mut webp = encode(&canvas)?;
+    // the encoder here is lossless: a photo comes out big, so fewer shades of each color make
+    // it small enough for a sticker (WhatsApp's own stay well under 1 MB)
+    for bits in [6u8, 5, 4] {
+        if webp.len() <= 300 << 10 {
+            break;
+        }
+        let mask = 0xffu8 << (8 - bits);
+        let mut c = canvas.clone();
+        for p in c.pixels_mut() {
+            for v in &mut p.0[..3] {
+                *v = (*v & mask) | (*v >> bits);
+            }
+        }
+        webp = encode(&c)?;
+    }
+    let preview = egui::ColorImage::from_rgba_unmultiplied([S as usize, S as usize], canvas.as_raw());
+    Ok((webp, preview))
+}
+
+pub fn is_photo(p: &std::path::Path) -> bool {
     let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     matches!(e.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif")
 }
 
 pub fn stage_files(files: Vec<std::path::PathBuf>) -> Staged {
     let preview = files.iter().find(|p| is_photo(p)).and_then(|p| std::fs::read(p).ok()).and_then(|b| decode(&b, 900));
-    Staged { files, preview }
+    Staged { files, preview, doc: false }
 }
 
 /// Where pasted images are written before they are sent.
@@ -444,6 +505,15 @@ pub fn paste_dir() -> std::path::PathBuf {
 
 /// A pasted image, saved as a JPEG (transparent parts become white, like WhatsApp does).
 pub fn stage_image(img: &egui::ColorImage) -> Option<Staged> {
+    stage_jpeg(img, "Pasted image")
+}
+
+/// A photo taken with the camera (Attach → Camera).
+pub fn stage_photo(img: &egui::ColorImage) -> Option<Staged> {
+    stage_jpeg(img, "Photo")
+}
+
+fn stage_jpeg(img: &egui::ColorImage, name: &str) -> Option<Staged> {
     let [w, h] = img.size();
     let mut rgb = image::RgbImage::new(w as u32, h as u32);
     for (px, c) in rgb.pixels_mut().zip(img.pixels()) {
@@ -455,13 +525,41 @@ pub fn stage_image(img: &egui::ColorImage) -> Option<Staged> {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&rgb).ok()?;
     let dir = paste_dir();
     std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join(format!("Pasted image {}.jpg", chrono::Local::now().format("%Y-%m-%d %H.%M.%S%.3f")));
+    let path = dir.join(format!("{name} {}.jpg", chrono::Local::now().format("%Y-%m-%d %H.%M.%S%.3f")));
     std::fs::write(&path, &out).ok()?;
-    Some(Staged { preview: decode(&out, 900), files: vec![path] })
+    Some(Staged { preview: decode(&out, 900), files: vec![path], doc: false })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audio_that_plays_and_stickers_made_here() {
+        assert_eq!(super::audio_mime("mp3", b""), Some("audio/mpeg"));
+        assert_eq!(super::audio_mime("m4a", b""), Some("audio/mp4"));
+        assert_eq!(super::audio_mime("wav", b""), None);
+        let mut ogg = b"OggS".to_vec();
+        ogg.resize(28, 0);
+        assert_eq!(super::audio_mime("ogg", &ogg), None, "Vorbis doesn't play as audio on the phone");
+        ogg.extend_from_slice(b"OpusHead\x01\x02");
+        ogg.resize(80, 0);
+        assert_eq!(super::audio_mime("ogg", &ogg), Some("audio/ogg; codecs=opus"));
+        assert!(super::sends_as_audio(std::path::Path::new("a/Song.MP3")));
+        assert!(!super::sends_as_audio(std::path::Path::new("a/notes.wav")));
+        assert_eq!(super::sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        // a wide picture: fitted in with see-through bands, or cut square
+        let mut png = vec![];
+        image::RgbImage::from_pixel(200, 100, image::Rgb([200, 30, 30])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let (webp, fit) = super::make_sticker(&png, false).unwrap();
+        assert_eq!(fit.size(), [512, 512]);
+        assert_eq!(fit.pixels()[0].a(), 0, "the band above is see-through");
+        assert_eq!(fit.pixels()[256 * 512 + 256].a(), 255);
+        let back = super::load(&webp).unwrap();
+        assert_eq!((back.width(), back.height()), (512, 512));
+        let (_, fill) = super::make_sticker(&png, true).unwrap();
+        assert_eq!(fill.pixels()[0].a(), 255, "cut square: no bands");
+    }
+
     #[test]
     fn cache_cleanup_removes_old_and_oversized_files() {
         let dir = std::env::temp_dir().join(format!("wrs-prune-{}", std::process::id()));

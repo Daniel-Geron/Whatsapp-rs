@@ -2,7 +2,7 @@
 
 use crate::bidi;
 use crate::media;
-use crate::net::{ChatAct, ChatInfo, Conn, Item, Meta, Net, STATUS};
+use crate::net::{ChatAct, ChatInfo, Conn, Item, Meta, Net, STATUS, SendAs};
 use crate::links;
 use crate::store::{Kind, LinkPreview, Msg, Quote, Status, Store};
 use crate::theme::{self, Pal, bold, font, icon};
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+mod attach;
 mod panels;
 use panels::{Page, RAIL_W, Tab, mi, mi_col};
 
@@ -126,6 +127,8 @@ struct Attach {
     focus: bool,
     /// Send the photo or video as view once (the ① button).
     once: bool,
+    /// Picked with Attach → Document: everything goes as a file.
+    doc: bool,
 }
 
 /// The full-window viewer: a photo, a sticker, a video or GIF, or a document.
@@ -415,6 +418,12 @@ pub struct App {
     msg_sel_from: (std::ops::Range<usize>, bidi::Unit),
     /// Files from the Open dialog, the clipboard or a drop, prepared on a worker thread.
     picked: Arc<std::sync::Mutex<Vec<media::Staged>>>,
+    /// Attach → Camera, while it's open.
+    snap: Option<attach::Snap>,
+    /// Answers from the location workers (where you are, a search, a map).
+    place_msgs: Arc<std::sync::Mutex<Vec<attach::PlaceMsg>>>,
+    /// A sticker made from a picture (Attach → New sticker), to show before it's sent.
+    sticker_made: Arc<std::sync::Mutex<Option<attach::Made>>>,
     /// A sound file chosen in the (off-thread) Open dialog, waiting to be applied.
     /// A picked sound file, and the chat it's for (None = the default sound).
     sound_pick: Arc<std::sync::Mutex<Option<(Option<String>, PathBuf)>>>,
@@ -618,6 +627,10 @@ enum Dialog {
     Clear { chat: String, keep_starred: bool },
     /// "Log out?"
     Logout,
+    /// Attach → Location, Event and New sticker (see `attach.rs`).
+    Location(Box<attach::LocDlg>),
+    Event(Box<attach::EventDlg>),
+    Sticker(Box<attach::StickerDlg>),
 }
 
 /// The search bar inside a chat.
@@ -1281,6 +1294,9 @@ impl App {
                 _ => vec![],
             })),
             attach: None,
+            snap: None,
+            place_msgs: Arc::default(),
+            sticker_made: Arc::default(),
             settings,
             demo_live: (demo && std::env::args().any(|a| a == "--live")).then(|| (Instant::now(), 0)),
             player: None,
@@ -2414,7 +2430,7 @@ impl App {
     /// next or previous chat in the list, Ctrl+F searches in the open chat (or everywhere
     /// when none is open), Ctrl+Shift+F everywhere.
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        if self.dialog.is_some() || self.viewer.is_some() || self.attach.is_some() || self.keys_open || self.story.is_some() {
+        if self.dialog.is_some() || self.viewer.is_some() || self.attach.is_some() || self.snap.is_some() || self.keys_open || self.story.is_some() {
             return;
         }
         let (prev, next, all, find) = ctx.input_mut(|i| {
@@ -2717,22 +2733,40 @@ impl App {
         out
     }
 
-    /// Sends files picked, pasted or dropped, the draft as the first one's caption. `once`: a
-    /// single photo or video, as view once.
-    fn send_files(&mut self, chat: String, files: Vec<PathBuf>, once: bool) {
-        let once = once && files.len() == 1 && files.first().is_some_and(|f| once_kind(f).is_some());
+    /// Sends files picked, pasted or dropped, the draft as the caption of the first one that
+    /// can have one (audio can't: then it goes as a message of its own). `how`: view once (a
+    /// single photo or video), or everything as files (Attach → Document).
+    fn send_files(&mut self, chat: String, files: Vec<PathBuf>, how: SendAs) {
+        let ok_once = files.len() == 1 && files.first().is_some_and(|f| once_kind(f).is_some());
+        let how = if how == SendAs::Once && !ok_once { SendAs::Auto } else { how };
+        let once = how == SendAs::Once;
+        let doc = how == SendAs::Document;
+        let cap_at = files.iter().position(|f| doc || !media::sends_as_audio(f));
+        if cap_at.is_none() && chat != STATUS {
+            let caption = self.drafts.remove(&chat).unwrap_or_default().trim().to_string();
+            if !caption.is_empty() {
+                self.send_text_to(chat.clone(), caption);
+            }
+        }
+        let cap_at = cap_at.unwrap_or(usize::MAX);
         if self.demo {
             // nothing goes out; the messages show as if sent, to try things with
             let caption = self.drafts.remove(&chat).unwrap_or_default().trim().to_string();
             for (i, f) in files.into_iter().enumerate() {
                 let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let kind = once_kind(&f).unwrap_or(Kind::Document);
+                let kind = if doc {
+                    Kind::Document
+                } else if media::sends_as_audio(&f) {
+                    Kind::Audio
+                } else {
+                    once_kind(&f).unwrap_or(Kind::Document)
+                };
                 let msg = Msg {
                     id: format!("DEMOFILE{}{i}", now()),
                     from_me: true,
                     ts: now(),
                     kind,
-                    text: if i == 0 { caption.clone() } else { String::new() },
+                    text: if i == cap_at { caption.clone() } else { String::new() },
                     status: Status::Delivered,
                     media: (!once).then(|| crate::store::Media { file_name: name, local: Some(f.clone()), ..Default::default() }),
                     once,
@@ -2761,7 +2795,7 @@ impl App {
                 from_me: true,
                 ts: now(),
                 kind: if once { once_kind(&f).unwrap_or(Kind::Image) } else { Kind::Document },
-                text: if i == 0 { caption.clone() } else { String::new() },
+                text: if i == cap_at { caption.clone() } else { String::new() },
                 status: Status::Pending,
                 media: (!once).then(|| crate::store::Media { file_name: name, ..Default::default() }),
                 once,
@@ -2772,7 +2806,7 @@ impl App {
                 self.once_files.insert(id.clone(), f.clone());
             }
             self.store.chat(&chat).upsert(msg);
-            conn.send_file(chat.clone(), id, f, if i == 0 { caption.clone() } else { String::new() }, self.store.chats.get(&chat).map_or(0, |c| c.ephemeral), once);
+            conn.send_file(chat.clone(), id, f, if i == cap_at { caption.clone() } else { String::new() }, self.store.chats.get(&chat).map_or(0, |c| c.ephemeral), how);
         }
         self.stick_bottom = true;
         self.store.dirty = true;
@@ -3150,10 +3184,11 @@ impl App {
                         conn.send_text(c.clone(), id.clone(), m.text.clone(), quote, m.mentions.clone(), m.link.clone(), ephemeral);
                     }
                     _ if m.once && self.once_files.get(&id).is_some_and(|p| p.exists()) => {
-                        conn.send_file(c.clone(), id.clone(), self.once_files[&id].clone(), m.text.clone(), ephemeral, true);
+                        conn.send_file(c.clone(), id.clone(), self.once_files[&id].clone(), m.text.clone(), ephemeral, SendAs::Once);
                     }
                     _ if md.local.as_ref().is_some_and(|p| p.exists()) && m.kind != Kind::Voice && !m.once => {
-                        conn.send_file(c.clone(), id.clone(), md.local.clone().unwrap(), m.text.clone(), ephemeral, false);
+                        let how = if m.kind == Kind::Document { SendAs::Document } else { SendAs::Auto };
+                        conn.send_file(c.clone(), id.clone(), md.local.clone().unwrap(), m.text.clone(), ephemeral, how);
                     }
                     _ => {
                         self.notice("This message can't be sent again from here. Send it again from the start.");
@@ -3168,7 +3203,12 @@ impl App {
             }
             Action::SendSticker(c, hash) => {
                 if self.demo {
-                    self.notice("Demo mode: nothing is sent.");
+                    // shown as sent, to try things with
+                    let media = Some(crate::store::Media { hash, w: 512, h: 512, ..Default::default() });
+                    let msg = Msg { id: format!("DEMOSTK{}", now()), from_me: true, ts: now(), kind: Kind::Sticker, status: Status::Delivered, media, ..Default::default() };
+                    self.store.chat(&c).upsert(msg);
+                    self.stick_bottom = true;
+                    self.sticker_list = None;
                     return;
                 }
                 let Some(conn) = &self.conn else { return };
@@ -3539,8 +3579,9 @@ impl App {
         if let Some(t) = self.thumbs.get(&key) {
             return t.clone();
         }
-        if self.demo {
-            let t = crate::demo::sticker_image(hash).map(|img| self.ctx_load(&key, img));
+        // (the demo's own stickers are drawn; one made here is a file like any other)
+        if let Some(img) = crate::demo::sticker_image(hash).filter(|_| self.demo) {
+            let t = Some(self.ctx_load(&key, img));
             self.thumbs.insert(key, t.clone());
             return t;
         }
@@ -8727,6 +8768,7 @@ impl App {
         let mut new_poll = false;
         let mut contacts = false;
         let mut pick_media = false;
+        let (mut camera, mut audio, mut location, mut event, mut sticker) = (false, false, false, false, false);
         if self.demo && ui.ctx().cumulative_frame_nr() == 2 && std::env::args().any(|a| a == "--attach-menu") {
             egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&ar));
         }
@@ -8738,13 +8780,47 @@ impl App {
             if panels::mi_tint(ui, icon::PHOTO, theme::hex(0x007bfc), "Photos & videos").clicked() {
                 pick_media = true;
             }
+            if panels::mi_tint(ui, icon::CAMERA, theme::hex(0xff2e74), "Camera").clicked() {
+                camera = true;
+            }
+            if panels::mi_tint(ui, icon::AUDIO, theme::hex(0xff7a29), "Audio").clicked() {
+                audio = true;
+            }
+            if panels::mi_tint(ui, icon::MAP_PIN, theme::hex(0x1fa855), "Location").clicked() {
+                location = true;
+            }
             if panels::mi_tint(ui, icon::CONTACT, theme::hex(0x009de2), "Contact").clicked() {
                 contacts = true;
             }
             if panels::mi_tint(ui, icon::POLL, theme::hex(0xffbc38), "Poll").clicked() {
                 new_poll = true;
             }
+            if panels::mi_tint(ui, icon::CALENDAR, theme::hex(0xd3396d), "Event").clicked() {
+                event = true;
+            }
+            if panels::mi_tint(ui, icon::STICKER, theme::hex(0x02a698), "New sticker").clicked() {
+                sticker = true;
+            }
         });
+        if camera {
+            self.open_camera(chat);
+        }
+        if audio {
+            let owner = crate::sys::own_window();
+            self.stage_async(move || {
+                let files = crate::sys::pick_audio(owner);
+                (!files.is_empty()).then(|| media::stage_files(files))
+            });
+        }
+        if location {
+            self.open_location(chat);
+        }
+        if event {
+            self.open_event(chat);
+        }
+        if sticker {
+            self.new_sticker(chat);
+        }
         if pick_media {
             let owner = crate::sys::own_window();
             self.stage_async(move || {
@@ -8753,10 +8829,11 @@ impl App {
             });
         }
         if pick {
+            // documents go as files, photos too (in full quality), as on WhatsApp
             let owner = crate::sys::own_window();
             self.stage_async(move || {
                 let files = crate::sys::pick_files(owner);
-                (!files.is_empty()).then(|| media::stage_files(files))
+                (!files.is_empty()).then(|| media::Staged { doc: true, ..media::stage_files(files) })
             });
         }
         if contacts {
@@ -8795,7 +8872,7 @@ impl App {
         // into the box, as in WhatsApp
         let typed = child.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if !t.trim().is_empty())))
             || child.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
-        if typed && self.dialog.is_none() && self.viewer.is_none() && self.attach.is_none() && child.memory(|m| m.focused().is_none()) {
+        if typed && self.dialog.is_none() && self.viewer.is_none() && self.attach.is_none() && self.snap.is_none() && child.memory(|m| m.focused().is_none()) {
             child.memory_mut(|m| m.request_focus(text_id));
         }
         let has_focus = child.memory(|m| m.has_focus(text_id));
@@ -9088,9 +9165,10 @@ impl App {
             self.attach = None;
             return;
         }
-        let (chat, files, tex, focus, once) = (a.chat.clone(), a.files.clone(), a.tex.clone(), a.focus, a.once);
+        let (chat, files, tex, focus, once, doc) = (a.chat.clone(), a.files.clone(), a.tex.clone(), a.focus, a.once, a.doc);
         // view once: one photo or video, to a chat (not a status)
-        let once_as = if chat != STATUS && files.len() == 1 { files.first().and_then(|f| once_kind(f)) } else { None };
+        let once_as = if chat != STATUS && files.len() == 1 && !doc { files.first().and_then(|f| once_kind(f)) } else { None };
+        let all_audio = !doc && files.iter().all(|f| media::sends_as_audio(f));
         let once = once && once_as.is_some();
         let mut toggle_once = false;
         // Enter sends, Shift+Enter is a new line in the caption, Escape cancels
@@ -9114,18 +9192,19 @@ impl App {
                 ui.set_width(w);
                 ui.label(bidi::label(ui, &format!("Send to {name}"), bold(16.0), pal.text, w, 1));
                 ui.add_space(10.0);
-                if let Some(t) = &tex {
+                if let Some(t) = tex.as_ref().filter(|_| !doc) {
                     let s = t.size_vec2();
                     let k = (w / s.x).min((screen.height() * 0.45) / s.y).min(1.0);
                     ui.vertical_centered(|ui| ui.image((t.id(), s * k)));
                     ui.add_space(6.0);
                 }
-                if tex.is_none() || files.len() > 1 {
+                if tex.is_none() || files.len() > 1 || doc {
                     for f in files.iter().take(6) {
                         let n = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         let size = std::fs::metadata(f).map(|m| media::human_size(m.len())).unwrap_or_default();
+                        let ic = if !doc && media::sends_as_audio(f) { icon::AUDIO } else { icon::DOC };
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(icon::DOC).font(font(13.5)).color(pal.text));
+                            ui.label(egui::RichText::new(ic).font(font(13.5)).color(pal.text));
                             ui.label(bidi::label(ui, &media::display_file_name(&n), font(13.5), pal.text, w - 110.0, 1));
                             ui.label(egui::RichText::new(size).font(font(13.5)).color(pal.dim));
                         });
@@ -9133,10 +9212,14 @@ impl App {
                     if files.len() > 6 {
                         ui.label(egui::RichText::new(format!("and {} more", files.len() - 6)).font(font(13.0)).color(pal.dim));
                     }
+                    if doc && files.iter().any(|f| media::is_photo(f)) {
+                        ui.label(egui::RichText::new("Photos go as files, in full quality").font(font(12.5)).color(pal.dim));
+                    }
                     ui.add_space(6.0);
                 }
                 let draft = self.drafts.entry(chat.clone()).or_default();
-                let (te, _) = bidi::text_edit(ui, draft, font(14.0), true, "caption", |t| t.hint_text("Add a caption").desired_rows(1).desired_width(f32::INFINITY));
+                let hint = if all_audio { "Add a message" } else { "Add a caption" };
+                let (te, _) = bidi::text_edit(ui, draft, font(14.0), true, "caption", |t| t.hint_text(hint).desired_rows(1).desired_width(f32::INFINITY));
                 if focus {
                     te.request_focus();
                 }
@@ -9184,7 +9267,7 @@ impl App {
         }
         if send {
             self.attach = None;
-            self.send_files(chat, files, once);
+            self.send_files(chat, files, if once { SendAs::Once } else if doc { SendAs::Document } else { SendAs::Auto });
             self.focus_composer = true;
         } else if cancel {
             self.attach = None;
@@ -9195,6 +9278,12 @@ impl App {
     /// A dimmed backdrop with a card in the middle. Returns true when it should close
     /// (backdrop clicked or Escape).
     fn modal(pal: Pal, ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+        Self::modal_at(pal, ctx, id, width, egui::Order::Tooltip, add)
+    }
+
+    /// [`Self::modal`] with its card on the `Foreground` layer, so the card's own pop-ups (a
+    /// calendar, a list of times) open over it.
+    fn modal_at(pal: Pal, ctx: &egui::Context, id: &str, width: f32, order: egui::Order, add: impl FnOnce(&mut Ui)) -> bool {
         let screen = ctx.content_rect();
         let mut close = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         // (motion.rs fades the backdrop and zooms the card in and out)
@@ -9205,7 +9294,7 @@ impl App {
             ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
         });
         let card = if pal.dark { theme::hex(0x233138) } else { Color32::WHITE };
-        egui::Area::new(Id::new((id, "card"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::Area::new(Id::new((id, "card"))).order(order).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             crate::motion::tag(ui, crate::motion::Motion::Modal, 0);
             egui::Frame::popup(ui.style()).fill(card).inner_margin(18.0).corner_radius(12.0).show(ui, |ui| {
                 ui.set_width(width.min(screen.width() - 80.0));
@@ -9228,6 +9317,21 @@ impl App {
         };
         let cancel_btn = |ui: &mut Ui| ui.add(egui::Button::new(egui::RichText::new("Cancel").font(font(14.0))).frame(false).min_size(vec2(80.0, 34.0))).clicked();
         match d {
+            Dialog::Location(l) => {
+                if let Some(l) = self.location_dialog(ctx, l) {
+                    self.dialog = Some(Dialog::Location(l));
+                }
+            }
+            Dialog::Event(e) => {
+                if let Some(e) = self.event_dialog(ctx, e) {
+                    self.dialog = Some(Dialog::Event(e));
+                }
+            }
+            Dialog::Sticker(st) => {
+                if let Some(st) = self.sticker_dialog(ctx, st) {
+                    self.dialog = Some(Dialog::Sticker(st));
+                }
+            }
             Dialog::Poll { chat, mut question, mut options, mut multi } => {
                 let mut done = None;
                 let mut close = Self::modal(pal, ctx, "poll-dialog", 420.0, |ui| {
@@ -11548,11 +11652,12 @@ impl crate::backend::App for App {
             match &mut self.attach {
                 Some(a) if a.chat == chat => {
                     a.files.extend(s.files);
+                    a.doc &= s.doc;
                     if a.tex.is_none() {
                         a.tex = tex;
                     }
                 }
-                _ => self.attach = Some(Attach { chat, files: s.files, tex, focus: true, once: false }),
+                _ => self.attach = Some(Attach { chat, files: s.files, tex, focus: true, once: false, doc: s.doc }),
             }
         }
         if self.last_save.elapsed() > Duration::from_secs(8) && !self.demo {
@@ -11598,6 +11703,9 @@ impl crate::backend::App for App {
         self.menu_open = egui::Popup::is_any_open(&ctx);
         // before the composer, so Enter and Escape go to the preview
         self.attach_ui(&ctx);
+        self.snap_ui(&ctx);
+        self.poll_places(&ctx);
+        self.poll_sticker(&ctx);
         let mut actions = vec![];
         match self.phase {
             Phase::Starting | Phase::Pairing { .. } | Phase::Expired => {
