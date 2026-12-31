@@ -21,7 +21,7 @@ use unicode_bidi::{Level, ParagraphBidiInfo};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod textbox;
-pub use textbox::text_edit;
+pub use textbox::{text_edit, text_edit_styled};
 
 fn is_rtl_char(c: char) -> bool {
     matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
@@ -261,7 +261,7 @@ pub fn galley(p: &Painter, text: &str, font: FontId, color: Color32, width: f32,
     let fmt = TextFormat::simple(font, color);
     if max_rows == usize::MAX && has_rtl(text) {
         // all of it is shown, so it can be selected too, like the text of a message
-        if let Some(g) = reading(p, text, &[(0..text.len(), fmt.clone())], width, max_rows) {
+        if let Some(g) = reading(p, text, &[(0..text.len(), fmt.clone())], width, max_rows, &[]) {
             return g;
         }
     }
@@ -352,19 +352,21 @@ fn directions(text: &str) -> Vec<bool> {
         .collect()
 }
 
-/// Cuts a line into rows that fit, each with the spaces that come after it.
-fn rows_of(line: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<Range<usize>> {
-    let mut rows = vec![];
+/// Cuts a line into rows that fit, each with the spaces that come after it: the first row in
+/// `width`, the others in `rest`.
+fn rows_of(line: &str, width: f32, rest: f32, measure: &dyn Fn(&str) -> f32) -> Vec<Range<usize>> {
+    let mut rows: Vec<Range<usize>> = vec![];
     let (mut start, mut end) = (0, 0);
+    let room = |rows: &Vec<Range<usize>>| if rows.is_empty() { width } else { rest };
     for word in line.split_inclusive(' ') {
         let to = end + word.len();
-        if end > start && measure(line[start..to].trim_end()) > width {
+        if end > start && measure(line[start..to].trim_end()) > room(&rows) {
             rows.push(start..end);
             start = end;
         }
         // too long for any row: it breaks anywhere
-        while measure(line[start..to].trim_end()) > width {
-            let cut = start + fitting(&line[start..to], width, measure);
+        while measure(line[start..to].trim_end()) > room(&rows) {
+            let cut = start + fitting(&line[start..to], room(&rows), measure);
             if cut >= to {
                 break;
             }
@@ -385,18 +387,26 @@ struct Row {
     rtl: bool,
     /// from left to right: (which bytes of the text, right to left)
     runs: Vec<(Range<usize>, bool)>,
+    /// how far it is from the side it starts at (a quote's, a list's)
+    indent: f32,
 }
 
+/// How far in a line's rows start: its first row, and the others. (Lines that aren't listed
+/// start at the side.)
+type Indents = [(f32, f32)];
+
 /// The rows of a text, in the order it's read in. `width` 0: it isn't wrapped.
-fn rows(text: &str, width: f32, measure: &dyn Fn(&str) -> f32) -> Vec<Row> {
+fn rows(text: &str, width: f32, measure: &dyn Fn(&str) -> f32, indents: &Indents) -> Vec<Row> {
     let mut out = vec![];
     let mut at = 0;
-    for (para, rtl) in text.split('\n').zip(directions(text)) {
+    for (n, (para, rtl)) in text.split('\n').zip(directions(text)).enumerate() {
         let order = Order::new(para, rtl);
-        for r in if width > 0.0 { rows_of(para, width, measure) } else { vec![0..para.len()] } {
+        let (first, rest) = indents.get(n).copied().unwrap_or_default();
+        let cut = if width > 0.0 { rows_of(para, (width - first).max(1.0), (width - rest).max(1.0), measure) } else { vec![0..para.len()] };
+        for (k, r) in cut.into_iter().enumerate() {
             let newline = r.end == para.len() && at + r.end < text.len();
             let runs = order.runs(r.clone()).into_iter().map(|(x, back)| (at + x.start..at + x.end, back)).collect();
-            out.push(Row { bytes: at + r.start..at + r.end, newline, rtl, runs });
+            out.push(Row { bytes: at + r.start..at + r.end, newline, rtl, runs, indent: if k == 0 { first } else { rest } });
         }
         at += para.len() + 1;
     }
@@ -448,7 +458,7 @@ fn lay(p: &Painter, text: &str, rows: &[Row], looks: &Looks, width: f32, wrapped
     let mut g: Galley = (*visual).clone();
     let mut lines = vec![];
     let (mut near, mut far) = (f32::INFINITY, f32::NEG_INFINITY);
-    for ((Row { bytes, newline, rtl, .. }, pieces), placed) in rows.iter().zip(&pieces).zip(&mut g.rows) {
+    for ((Row { bytes, newline, rtl, indent, .. }, pieces), placed) in rows.iter().zip(&pieces).zip(&mut g.rows) {
         let t = &text[bytes.clone()];
         let content = placed.row.size.x;
         // where every sign is, from where the row starts
@@ -480,7 +490,7 @@ fn lay(p: &Painter, text: &str, rows: &[Row], looks: &Looks, width: f32, wrapped
         // (the spaces at its end)
         let words = t.trim_end_matches(' ').chars().count();
         let spare: f32 = if wrapped { signs.iter().filter(|s| s.from >= words).map(|s| s.right - s.left).sum() } else { 0.0 };
-        let mut x = if *rtl { width - content } else { 0.0 };
+        let mut x = if *rtl { width - content - indent } else { *indent };
         if !wrapped {
             x = x.max(0.0);
         }
@@ -601,12 +611,38 @@ pub struct RichColors {
     pub text: Color32,
     pub link: Color32,
     pub mention: Color32,
+    /// behind `inline code`
+    pub code: Color32,
 }
 
-/// Lays out formatted text (see `crate::format`): bold, italic, strikethrough, monospace,
-/// @mentions, and links (found here). Also returns the clickable parts as (character range
-/// in the galley's text, target), for [`link_at`].
-pub fn galley_rich(p: &Painter, rich: &crate::format::Rich, font: FontId, colors: &RichColors, width: f32, max_rows: usize) -> (Arc<Galley>, Vec<(Range<usize>, Target)>) {
+/// How wide the bar beside a quote is, and how far in from it the quote's text starts.
+const QUOTE_BAR: f32 = 3.0;
+const QUOTE_IN: f32 = 11.0;
+
+/// How a style looks: the font and the rest. (For a message, and for the text box it's typed in.)
+fn styled(f: &mut TextFormat, st: crate::format::Style, size: f32, color: Color32, code: Color32) {
+    if st.bold {
+        f.font_id = crate::theme::bold(size);
+    }
+    if st.mono || st.code {
+        f.font_id = FontId::monospace(size * 0.95);
+    }
+    if st.code {
+        f.background = code;
+        f.background_corner_radius = egui::CornerRadius::same(3);
+        f.expand_bg = 1.5;
+    }
+    f.italics |= st.italic;
+    if st.strike {
+        f.strikethrough = egui::Stroke::new(1.0, color);
+    }
+}
+
+/// Lays out formatted text (see `crate::format`): bold, italic, strikethrough, monospace, inline
+/// code, quotes, lists, @mentions, and links (found here). Also returns the clickable parts as
+/// (character range in the galley's text, target), for [`link_at`], and the bars beside its
+/// quotes (relative to where the galley is drawn).
+pub fn galley_rich(p: &Painter, rich: &crate::format::Rich, font: FontId, colors: &RichColors, width: f32, max_rows: usize) -> (Arc<Galley>, Vec<(Range<usize>, Target)>, Vec<Rect>) {
     let text = &rich.text;
     let mut targets: Vec<(Range<usize>, Target)> = crate::links::find(text).into_iter().map(|(r, u)| (r, Target::Url(u))).collect();
     targets.retain(|(r, _)| !rich.mentions.iter().any(|(m, _)| m.start < r.end && r.start < m.end));
@@ -621,16 +657,7 @@ pub fn galley_rich(p: &Painter, rich: &crate::format::Rich, font: FontId, colors
         let inside = |r: &Range<usize>| r.start <= w[0] && w[1] <= r.end;
         let mut f = plain.clone();
         for (_, st) in rich.spans.iter().filter(|(r, _)| inside(r)) {
-            if st.bold {
-                f.font_id = crate::theme::bold(font.size);
-            }
-            if st.mono {
-                f.font_id = FontId::monospace(font.size * 0.95);
-            }
-            f.italics |= st.italic;
-            if st.strike {
-                f.strikethrough = egui::Stroke::new(1.0, colors.text);
-            }
+            styled(&mut f, *st, font.size, colors.text, colors.code);
         }
         match targets.iter().find(|(r, _)| inside(r)) {
             Some((_, Target::Person(_))) => f.color = colors.mention,
@@ -647,30 +674,96 @@ pub fn galley_rich(p: &Painter, rich: &crate::format::Rich, font: FontId, colors
         looks.push((0..0, plain));
     }
 
-    let g = has_rtl(text).then(|| reading(p, text, &looks, width, max_rows)).flatten();
+    // quotes start further in, and so do the rows of a list item after its first
+    let mut indents: Vec<(f32, f32)> = vec![];
+    if let Some(last) = rich.blocks.last() {
+        indents.resize(last.0 + 1, (0.0, 0.0));
+        let lines: Vec<&str> = text.split('\n').collect();
+        for (n, b) in &rich.blocks {
+            let q = if b.quote { QUOTE_IN } else { 0.0 };
+            let mark: String = lines.get(*n).map_or(String::new(), |l| l.chars().take(b.list).collect());
+            indents[*n] = (q, q + width_of(p, &font, &mark));
+        }
+    }
+
+    let g = (has_rtl(text) || !indents.is_empty()).then(|| reading(p, text, &looks, width, max_rows, &indents)).flatten();
     let g = g.unwrap_or_else(|| {
         // (egui does it by itself)
         let sections = looks.into_iter().map(|(r, f)| LayoutSection::new(ByteIndex(r.start)..ByteIndex(r.end), f)).collect();
         p.layout_job(LayoutJob { text: text.clone(), sections, wrap: wrapping(width, max_rows), ..Default::default() })
     });
+    let bars = quote_bars(&g, rich);
     let chars = |b: usize| text[..b].chars().count();
-    (g, targets.into_iter().map(|(r, t)| (chars(r.start)..chars(r.end), t)).collect())
+    (g, targets.into_iter().map(|(r, t)| (chars(r.start)..chars(r.end), t)).collect(), bars)
+}
+
+/// The bars beside the quotes of a laid-out message: one beside every run of quoted lines, at the
+/// side they start at.
+fn quote_bars(g: &Galley, rich: &crate::format::Rich) -> Vec<Rect> {
+    if !rich.blocks.iter().any(|(_, b)| b.quote) {
+        return vec![];
+    }
+    let dirs = directions(&g.job.text);
+    let quoted = |n: usize| rich.blocks.iter().any(|(l, b)| *l == n && b.quote);
+    let mut bars: Vec<(usize, Rect)> = vec![];
+    let mut line = 0;
+    for row in &g.rows {
+        if quoted(line) {
+            let rtl = dirs.get(line).copied().unwrap_or(false);
+            let x = if rtl { g.rect.right() - QUOTE_BAR } else { g.rect.left() };
+            let r = Rect::from_min_size(pos2(x, row.pos.y), egui::vec2(QUOTE_BAR, row.size.y));
+            match bars.last_mut() {
+                Some((l, b)) if (*l == line || *l + 1 == line) && b.left() == x => {
+                    *b = b.union(r);
+                    *l = line;
+                }
+                _ => bars.push((line, r)),
+            }
+        }
+        if row.ends_with_newline {
+            line += 1;
+        }
+    }
+    bars.into_iter().map(|b| b.1).collect()
+}
+
+/// The looks of a text being typed: its formatting shows as it will in the message, and the marks
+/// stay, fainter. (For [`text_edit_styled`].)
+pub fn typed_looks(text: &str, font: &FontId, color: Color32, faint: Color32, code: Color32) -> Vec<(Range<usize>, TextFormat)> {
+    use crate::format::{Lead, Part};
+    let plain = TextFormat::simple(font.clone(), color);
+    let mut out: Vec<(Range<usize>, TextFormat)> = crate::format::parts(text)
+        .into_iter()
+        .map(|part| match part {
+            Part::Text(r, st) => {
+                let mut f = plain.clone();
+                styled(&mut f, st, font.size, color, code);
+                (r, f)
+            }
+            Part::Lead(r, Lead::Number) => (r, plain.clone()),
+            Part::Mark(r) | Part::Lead(r, _) => (r, TextFormat::simple(font.clone(), faint)),
+        })
+        .collect();
+    if out.is_empty() {
+        out.push((0..text.len(), plain));
+    }
+    out
 }
 
 /// Lays out a text with right-to-left letters in it that can be selected and copied: the galley has
 /// the text as it's read, and a place for each of its characters (see [`char_rects`]). Every
 /// paragraph is at its own side, as on the phone; draw all of it at [`draw_x`].
-fn reading(p: &Painter, text: &str, looks: &Looks, width: f32, max_rows: usize) -> Option<Arc<Galley>> {
-    // (it's only asked for parts of `text`, and each part of that has its own font)
-    let measure = |s: &str| -> f32 {
-        let at = s.as_ptr() as usize - text.as_ptr() as usize;
-        looks.iter().map(|(r, f)| (r.start.max(at)..r.end.min(at + s.len()), f)).filter(|x| !x.0.is_empty()).map(|(r, f)| width_of(p, &f.font_id, &text[r])).sum()
-    };
-    let mut rows = rows(text, width.max(1.0), &measure);
+fn reading(p: &Painter, text: &str, looks: &Looks, width: f32, max_rows: usize, indents: &Indents) -> Option<Arc<Galley>> {
+    let measure = |s: &str| measured(p, text, looks, s);
+    let mut rows = rows(text, width.max(1.0), &measure, indents);
     rows.truncate(max_rows.max(1));
     let ppp = p.pixels_per_point();
-    let wide = (rows.iter().map(|r| measure(text[r.bytes.clone()].trim_end_matches(' '))).fold(0.0, f32::max) * ppp).ceil() / ppp;
+    let wide = (rows.iter().map(|r| measure(text[r.bytes.clone()].trim_end_matches(' ')) + r.indent).fold(0.0, f32::max) * ppp).ceil() / ppp;
     let (mut g, _) = lay(p, text, &rows, looks, wide, true)?;
+    if !indents.is_empty() {
+        // (what's in front of a row that starts further in is part of the text too)
+        g.rect = g.rect.union(Rect::from_min_max(pos2(0.0, 0.0), pos2(wide, g.rect.bottom())));
+    }
     if starts_rtl(text) {
         // (its right side is where it's drawn)
         Arc::make_mut(&mut g.job).halign = Align::RIGHT;
@@ -684,6 +777,12 @@ fn reading(p: &Painter, text: &str, looks: &Looks, width: f32, max_rows: usize) 
         }
     }
     Some(Arc::new(g))
+}
+
+/// How wide a part `s` of `text` is, where each part of that has its own font.
+fn measured(p: &Painter, text: &str, looks: &Looks, s: &str) -> f32 {
+    let at = s.as_ptr() as usize - text.as_ptr() as usize;
+    looks.iter().map(|(r, f)| (r.start.max(at)..r.end.min(at + s.len()), f)).filter(|x| !x.0.is_empty()).map(|(r, f)| width_of(p, &f.font_id, &text[r])).sum()
 }
 
 /// Where a glyph is drawn: its left and right side, and whether it goes from right to left. In a
@@ -817,8 +916,9 @@ mod tests {
 
     /// Shows a text in a message `width` wide.
     fn message(p: &Painter, text: &str, width: f32) -> (Arc<Galley>, Vec<(Range<usize>, Target)>) {
-        let colors = RichColors { text: Color32::WHITE, link: Color32::BLUE, mention: Color32::WHITE };
-        galley_rich(p, &crate::format::parse(text, |_| None), FontId::proportional(14.5), &colors, width, usize::MAX)
+        let colors = RichColors { text: Color32::WHITE, link: Color32::BLUE, mention: Color32::WHITE, code: Color32::GRAY };
+        let (g, links, _) = galley_rich(p, &crate::format::parse(text, |_| None), FontId::proportional(14.5), &colors, width, usize::MAX);
+        (g, links)
     }
 
     #[test]
@@ -831,8 +931,8 @@ mod tests {
             for _ in 0..2 {
                 let mut out = ctx.run_ui(Default::default(), |ui| {
                     let rich = crate::format::parse("ab `cd`", |_| None);
-                    let colors = RichColors { text: Color32::WHITE, link: Color32::WHITE, mention: Color32::WHITE };
-                    let (g, _) = galley_rich(ui.painter(), &rich, FontId::proportional(size), &colors, 500.0, 1);
+                    let colors = RichColors { text: Color32::WHITE, link: Color32::WHITE, mention: Color32::WHITE, code: Color32::GRAY };
+                    let (g, _, _) = galley_rich(ui.painter(), &rich, FontId::proportional(size), &colors, 500.0, 1);
                     let gl = &g.rows[0].row.glyphs;
                     ys = (gl[0].pos.y, gl[gl.len() - 1].pos.y);
                 });
@@ -1036,6 +1136,46 @@ mod tests {
             let (start, n) = (g.job.text.find('W').unwrap(), 8);
             let on = char_rects(&g)[start..start + n].iter().fold(Rect::NOTHING, |a, b| a.union(*b));
             assert!((on.width() - wide).abs() < 1.0, "{} {wide}", on.width());
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A quote starts further in, with a bar at its side; the rows of a list item after its first
+    /// start where its text does. In Hebrew, from the right.
+    #[test]
+    fn quotes_and_lists_start_further_in() {
+        let mut out = context().run_ui(Default::default(), |ui| {
+            let colors = RichColors { text: Color32::WHITE, link: Color32::BLUE, mention: Color32::WHITE, code: Color32::GRAY };
+            for (text, rtl) in [
+                ("- one two three four five six seven eight nine ten\n> quoted words\nplain", false),
+                ("- אחת שתיים שלוש ארבע חמש שש שבע שמונה תשע עשר\n> מילים מצוטטות\nרגיל", true),
+            ] {
+                let rich = crate::format::parse(text, |_| None);
+                let (g, _, bars) = galley_rich(ui.painter(), &rich, FontId::proportional(14.5), &colors, 160.0, usize::MAX);
+                assert_eq!(g.job.halign == Align::RIGHT, rtl);
+                let lines = lines_of(&g);
+                // where a row's text begins, on the side it's read from
+                let start = |r: usize| {
+                    let s = lines[r].signs.iter().filter(|s| g.rows[r].glyphs[s.from].chr != ' ');
+                    if rtl { s.map(|s| s.right).fold(f32::MIN, f32::max) } else { s.map(|s| s.left).fold(f32::MAX, f32::min) }
+                };
+                let side = if rtl { g.rect.right() } else { g.rect.left() };
+                let item = g.rows.iter().position(|r| r.ends_with_newline).unwrap() + 1;
+                assert!(item >= 2, "{text}: the item is several rows");
+                assert!((start(0) - side).abs() < 0.6, "{text}: the bullet is at the side");
+                let r = char_rects(&g)[2];
+                let words = if rtl { r.right() } else { r.left() };
+                for row in 1..item {
+                    assert!((start(row) - words).abs() < 0.6, "{text}: row {row} at {} not {words}", start(row));
+                }
+                let inward = if rtl { -QUOTE_IN } else { QUOTE_IN };
+                assert!((start(item) - (side + inward)).abs() < 0.6, "{text}: the quote is further in");
+                assert!((start(item + 1) - side).abs() < 0.6, "{text}: and the plain line isn't");
+                assert_eq!(bars.len(), 1);
+                assert!((if rtl { bars[0].right() } else { bars[0].left() } - side).abs() < 0.1);
+                assert!((bars[0].center().y - g.rows[item].rect().center().y).abs() < 0.1);
+                assert!(g.size().x <= 160.5);
+            }
         });
         out.textures_delta.clear();
     }

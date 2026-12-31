@@ -2468,11 +2468,11 @@ impl App {
             let picked = egui::TextEdit::load_state(ctx, text_id).and_then(|s| s.cursor.char_range()).is_some_and(|r| !r.is_empty());
             let mark = ctx.input_mut(|i| {
                 if i.consume_key(cs, Key::X) {
-                    Some('~')
+                    Some("~")
                 } else if i.consume_key(ctrl, Key::B) {
-                    Some('*')
+                    Some("*")
                 } else if picked && i.consume_key(ctrl, Key::I) {
-                    Some('_')
+                    Some("_")
                 } else {
                     None
                 }
@@ -7663,7 +7663,7 @@ impl App {
                 None => qname,
             };
             let ng = bidi::galley(&p, &qname, bold(13.0), col, inner_max - 20.0, 1);
-            let tg = bidi::galley(&p, &q.text, font(13.5), pal.dim, inner_max - 20.0, 3);
+            let tg = bidi::galley(&p, &crate::format::plain(&q.text), font(13.5), pal.dim, inner_max - 20.0, 3);
             (q.id.clone(), ng, tg, col, group)
         });
         let revoked = m.revoked;
@@ -7693,15 +7693,15 @@ impl App {
             font(14.5)
         };
         let link_col = if pal.dark { theme::hex(0x53bdeb) } else { theme::hex(0x027eb5) };
-        let (body_g, body_links) = if body_text.is_empty() {
-            (None, vec![])
+        let (body_g, body_links, quote_bars) = if body_text.is_empty() {
+            (None, vec![], vec![])
         } else if revoked || poll.is_some() {
-            (Some(bidi::galley(&p, &body_text, body_font.clone(), if revoked { pal.dim } else { text_col }, inner_max, usize::MAX)), vec![])
+            (Some(bidi::galley(&p, &body_text, body_font.clone(), if revoked { pal.dim } else { text_col }, inner_max, usize::MAX)), vec![], vec![])
         } else {
             let rich = crate::format::parse(&body_text, |d| self.mention(d, &m.mentions));
-            let colors = bidi::RichColors { text: text_col, link: link_col, mention: if pal.dark { theme::hex(0x53bdeb) } else { theme::hex(0x027eb5) } };
-            let (g, l) = bidi::galley_rich(&p, &rich, body_font.clone(), &colors, inner_max, usize::MAX);
-            (Some(g), l)
+            let colors = bidi::RichColors { text: text_col, link: link_col, mention: link_col, code: code_bg(pal) };
+            let (g, l, bars) = bidi::galley_rich(&p, &rich, body_font.clone(), &colors, inner_max, usize::MAX);
+            (Some(g), l, bars)
         };
         // the link's preview card
         let link_card = m.link.clone().filter(|_| !revoked && m.media.is_none() && poll.is_none()).map(|lp| {
@@ -7794,7 +7794,8 @@ impl App {
         if let Some(g) = &body_g {
             content_w = content_w.max(g.size().x);
             h += g.size().y;
-            let last_w = g.rows.last().map_or(0.0, |r| r.rect().width());
+            // (from the left: a quote's row starts further in)
+            let last_w = g.rows.last().map_or(0.0, |r| (r.rect().right() - g.rect.left()).clamp(0.0, g.size().x));
             let rtl_last = g.job.halign == egui::Align::RIGHT;
             if !rtl_last && last_w + meta_w + 12.0 <= inner_max.max(content_w) {
                 meta_inline = true;
@@ -8120,6 +8121,9 @@ impl App {
             }
             if tresp.hovered() && hit.is_none() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
+            for r in &quote_bars {
+                ui.painter().rect_filled(r.translate(at.to_vec2()), 1.5, text_col.gamma_multiply(0.4));
             }
             ui.painter().galley(at, g, text_col);
             if tresp.clicked() && hit.is_none() && ui.input(|i| i.modifiers.ctrl) {
@@ -8925,21 +8929,49 @@ impl App {
                 }
             });
         }
+        // a new line in a list starts its next item (and on an empty item, ends the list), and one
+        // in a quote goes on with the quote, as in WhatsApp
+        if has_focus && !send && picks.is_empty() && emoji_picks.is_empty() {
+            let enter = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::Enter, pressed: true, .. });
+            if child.input(|i| i.events.iter().any(enter)) {
+                let mut st = egui::TextEdit::load_state(child.ctx(), text_id).unwrap_or_default();
+                if let Some((t, at)) = st.cursor.char_range().and_then(|r| r.single()).and_then(|c| crate::format::next_line(draft, c.index.0)) {
+                    child.input_mut(|i| i.events.retain(|e| !enter(e)));
+                    *draft = t;
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+                    st.store(child.ctx(), text_id);
+                }
+            }
+        }
         if emoji_close {
             self.emoji_shut = Some(draft.clone());
         }
         let before = draft.clone();
+        // the formatting shows as it's typed (see `bidi::typed_looks`)
+        let (faint, code) = (pal.dim.gamma_multiply(0.8), code_bg(pal));
+        let looks = move |t: &str, color: Color32| bidi::typed_looks(t, &font(15.0), color, faint, code);
+        // a click on the formatting buttons leaves the keyboard with the box, and the words picked
+        // in it (egui would take both away)
+        let bar = ui.ctx().data(|d| d.get_temp::<Rect>(Id::new("format-bar")));
+        let on_bar = bar.is_some_and(|b| ui.input(|i| i.pointer.interact_pos().is_some_and(|p| b.contains(p))));
+        let surrender = ui.ctx().options(|o| o.input_options.surrender_focus_on);
+        if on_bar {
+            ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never);
+        }
         // scrolls once the text is taller than the box (the box grows up to 6 rows)
         let (resp, rows) = egui::ScrollArea::vertical()
             .id_salt("composer-scroll")
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
-                bidi::text_edit(ui, draft, font(15.0), true, "composer", |t| {
+                bidi::text_edit_styled(ui, draft, font(15.0), true, "composer", Some(&looks), |t| {
                     // (with a frame set, egui ignores `margin`)
                     t.frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6))).hint_text("Type a message").desired_width(f32::INFINITY).desired_rows(1)
                 })
             })
             .inner;
+        if on_bar {
+            ui.ctx().options_mut(|o| o.input_options.surrender_focus_on = surrender);
+        }
         if rows != self.composer_rows {
             self.composer_rows = rows;
             ui.ctx().request_repaint();
@@ -9036,6 +9068,20 @@ impl App {
         }
         if let Some(i) = emoji_pick {
             self.apply_emoji_code(ui.ctx(), chat, emoji_picks[i].as_str());
+        }
+        // buttons for formatting, above the words picked (not while they're being picked)
+        let picked = ui.ctx().data(|d| d.get_temp::<Rect>(text_id.with("picked")));
+        if let Some(at) = picked.filter(|_| has_focus && picks.is_empty() && emoji_picks.is_empty() && !self.emoji_open && !resp.is_pointer_button_down_on()) {
+            if let Some(f) = self.format_bar(ui.ctx(), chat, at, r) {
+                match f {
+                    Fmt::Mark(m) => self.wrap_draft(ui.ctx(), chat, m),
+                    Fmt::Lead(l) => self.lead_draft(ui.ctx(), chat, l),
+                }
+                ui.ctx().memory_mut(|m| m.request_focus(text_id));
+                ui.ctx().request_repaint();
+            }
+        } else if bar.is_some() {
+            ui.ctx().data_mut(|d| d.remove::<Rect>(Id::new("format-bar")));
         }
         // send button
         let sb = Rect::from_center_size(pos2(row.right() - 32.0, row.bottom() - 31.0), vec2(42.0, 42.0));
@@ -9219,7 +9265,9 @@ impl App {
                 }
                 let draft = self.drafts.entry(chat.clone()).or_default();
                 let hint = if all_audio { "Add a message" } else { "Add a caption" };
-                let (te, _) = bidi::text_edit(ui, draft, font(14.0), true, "caption", |t| t.hint_text(hint).desired_rows(1).desired_width(f32::INFINITY));
+                let (faint, code) = (pal.dim.gamma_multiply(0.8), code_bg(pal));
+                let looks = move |t: &str, color: Color32| bidi::typed_looks(t, &font(14.0), color, faint, code);
+                let (te, _) = bidi::text_edit_styled(ui, draft, font(14.0), true, "caption", Some(&looks), |t| t.hint_text(hint).desired_rows(1).desired_width(f32::INFINITY));
                 if focus {
                     te.request_focus();
                 }
@@ -10311,6 +10359,11 @@ fn small_avatar(ctx: &egui::Context) -> u32 {
 
 /// Draws a galley with its left edge at `x`, whatever its alignment (right-to-left galleys
 /// from [`bidi::galley`] are anchored at their right edge).
+/// What's behind `inline code`, in a message and in the box it's typed in.
+fn code_bg(pal: Pal) -> Color32 {
+    if pal.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(16) }
+}
+
 fn put(p: &egui::Painter, g: Arc<egui::Galley>, x: f32, y: f32, col: Color32) {
     let ax = if g.job.halign == egui::Align::RIGHT { x + g.size().x } else { x };
     p.galley(pos2(ax, y), g, col);
@@ -10345,48 +10398,122 @@ fn group_reactions(r: &[(String, String)]) -> Vec<(String, usize)> {
 
 /// Wraps `chars[a..b]` in `mark`s, or unwraps it when it already is, and gives the new
 /// selection. Spaces at the ends stay outside (WhatsApp only formats `*words*` that touch
-/// their marks), and each line is wrapped on its own, since a mark doesn't carry over a line.
-fn wrap_marks(chars: &mut Vec<char>, a: usize, b: usize, mark: char) -> (usize, usize) {
+/// their marks), and each line is wrapped on its own, since a mark doesn't carry over a line
+/// (but a "```" block takes all of them).
+fn wrap_marks(chars: &mut Vec<char>, a: usize, b: usize, mark: &str) -> (usize, usize) {
+    let m: Vec<char> = mark.chars().collect();
+    let n = m.len();
     if a == b {
-        chars.splice(a..a, [mark, mark]);
-        return (a + 1, a + 1);
+        chars.splice(a..a, m.iter().chain(&m).copied());
+        return (a + n, a + n);
     }
-    if a > 0 && b < chars.len() && chars[a - 1] == mark && chars[b] == mark {
-        chars.remove(b);
-        chars.remove(a - 1);
-        return (a - 1, b - 1);
+    if a >= n && b + n <= chars.len() && chars[a - n..a] == m[..] && chars[b..b + n] == m[..] {
+        chars.drain(b..b + n);
+        chars.drain(a - n..a);
+        return (a - n, b - n);
     }
-    if b - a >= 2 && chars[a] == mark && chars[b - 1] == mark && !chars[a..b].contains(&'\n') {
-        chars.remove(b - 1);
-        chars.remove(a);
-        return (a, b - 2);
+    // (a ``` block may have several lines; the other marks are each on one)
+    let block = n == 3;
+    if b - a >= 2 * n && chars[a..a + n] == m[..] && chars[b - n..b] == m[..] && (block || !chars[a..b].contains(&'\n')) {
+        chars.drain(b - n..b);
+        chars.drain(a..a + n);
+        return (a, b - 2 * n);
     }
     let mut out = Vec::with_capacity(b - a + 8);
     let mut inner = None;
-    let lines: Vec<&[char]> = chars[a..b].split(|c| *c == '\n').collect();
-    for (n, line) in lines.iter().enumerate() {
-        if n > 0 {
+    let lines: Vec<&[char]> = if block { vec![&chars[a..b]] } else { chars[a..b].split(|c| *c == '\n').collect() };
+    for (k, line) in lines.iter().enumerate() {
+        if k > 0 {
             out.push('\n');
         }
         match (line.iter().position(|c| !c.is_whitespace()), line.iter().rposition(|c| !c.is_whitespace())) {
             (Some(s), Some(e)) => {
                 out.extend_from_slice(&line[..s]);
-                out.push(mark);
+                out.extend_from_slice(&m);
                 let start = out.len();
                 out.extend_from_slice(&line[s..=e]);
                 inner = Some((start, out.len()));
-                out.push(mark);
+                out.extend_from_slice(&m);
                 out.extend_from_slice(&line[e + 1..]);
             }
             _ => out.extend_from_slice(line),
         }
     }
-    let (n, one_line) = (out.len(), lines.len() == 1);
+    let (len, one_line) = (out.len(), lines.len() == 1);
     chars.splice(a..b, out);
     match inner {
         // one line: the words stay picked, so the same keys take the marks off again
         Some((s, e)) if one_line => (a + s, a + e),
-        _ => (a, a + n),
+        _ => (a, a + len),
+    }
+}
+
+/// Whether the characters `a..b` have a mark around them (as [`wrap_marks`] would take off).
+fn marked_with(chars: &[char], a: usize, b: usize, mark: &str) -> bool {
+    let m: Vec<char> = mark.chars().collect();
+    let n = m.len();
+    (a >= n && b + n <= chars.len() && chars[a - n..a] == m[..] && chars[b..b + n] == m[..]) || (b >= a + 2 * n && chars[a..a + n] == m[..] && chars[b - n..b] == m[..])
+}
+
+/// What a button of the bar above the words picked in the message box does.
+#[derive(Clone, Copy, PartialEq)]
+enum Fmt {
+    Mark(&'static str),
+    Lead(crate::format::Lead),
+}
+
+/// The buttons of that bar, and what they say when pointed at.
+const FORMATS: [(Fmt, &str); 8] = [
+    (Fmt::Mark("*"), "Bold  (Ctrl+B)"),
+    (Fmt::Mark("_"), "Italic  (Ctrl+I)"),
+    (Fmt::Mark("~"), "Strikethrough  (Ctrl+Shift+X)"),
+    (Fmt::Mark("```"), "Monospace"),
+    (Fmt::Mark("`"), "Inline code"),
+    (Fmt::Lead(crate::format::Lead::Quote), "Quote"),
+    (Fmt::Lead(crate::format::Lead::Bullet), "Bulleted list"),
+    (Fmt::Lead(crate::format::Lead::Number), "Numbered list"),
+];
+
+/// Draws a button of that bar: its sign, centered on `c`.
+fn format_sign(p: &egui::Painter, f: Fmt, c: egui::Pos2, col: Color32) {
+    use crate::format::Lead;
+    use egui::TextFormat;
+    let text = |t: &str, fmt: TextFormat| {
+        let g = p.layout_job(egui::text::LayoutJob::single_section(t.into(), fmt));
+        p.galley(c - g.size() / 2.0, g, col);
+    };
+    let line = |y: f32, x0: f32, x1: f32| p.line_segment([pos2(c.x + x0, c.y + y), pos2(c.x + x1, c.y + y)], Stroke::new(1.6, col));
+    match f {
+        Fmt::Mark("*") => text("B", TextFormat::simple(bold(16.0), col)),
+        Fmt::Mark("_") => {
+            // (a slanted I of Segoe UI is a bare stroke: this one has its serifs)
+            let s = Stroke::new(1.7, col);
+            p.line_segment([pos2(c.x + 1.8, c.y - 6.0), pos2(c.x - 1.8, c.y + 6.0)], s);
+            p.line_segment([pos2(c.x - 1.2, c.y - 6.0), pos2(c.x + 5.0, c.y - 6.0)], s);
+            p.line_segment([pos2(c.x - 5.0, c.y + 6.0), pos2(c.x + 1.2, c.y + 6.0)], s);
+        }
+        Fmt::Mark("~") => text("S", TextFormat { strikethrough: Stroke::new(1.4, col), ..TextFormat::simple(font(16.0), col) }),
+        Fmt::Mark("```") => text("M", TextFormat::simple(egui::FontId::monospace(15.0), col)),
+        Fmt::Mark(_) => text("</>", TextFormat::simple(egui::FontId::monospace(12.5), col)),
+        Fmt::Lead(Lead::Quote) => {
+            p.rect_filled(Rect::from_min_max(pos2(c.x - 8.0, c.y - 7.0), pos2(c.x - 5.5, c.y + 7.0)), 1.0, col);
+            for y in [-4.5, 0.0, 4.5] {
+                line(y, -1.5, 8.0);
+            }
+        }
+        Fmt::Lead(Lead::Bullet) => {
+            for y in [-5.0, 0.0, 5.0] {
+                p.circle_filled(pos2(c.x - 6.5, c.y + y), 1.7, col);
+                line(y, -2.5, 8.5);
+            }
+        }
+        Fmt::Lead(Lead::Number) => {
+            for (y, n) in [(-4.5, "1"), (4.5, "2")] {
+                let g = p.layout_no_wrap(n.into(), bold(9.0), col);
+                p.galley(pos2(c.x - 6.5 - g.size().x / 2.0, c.y + y - g.size().y / 2.0), g, col);
+                line(y, -2.0, 8.5);
+            }
+        }
     }
 }
 
@@ -10461,9 +10588,9 @@ impl App {
     }
 
     /// Puts the words picked in the message box between two `mark`s (`*bold*`, `_italic_`,
-    /// `~strikethrough~`), or takes them off again; with nothing picked, puts a pair at the
-    /// cursor to type between.
-    fn wrap_draft(&mut self, ctx: &egui::Context, chat: &str, mark: char) {
+    /// `~strikethrough~`, "```monospace```", `` `code` ``), or takes them off again; with nothing
+    /// picked, puts a pair at the cursor to type between.
+    fn wrap_draft(&mut self, ctx: &egui::Context, chat: &str, mark: &str) {
         let draft = self.drafts.entry(chat.to_string()).or_default();
         let id = Id::new(("bidi_edit", "composer"));
         let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -10474,6 +10601,76 @@ impl App {
         *draft = chars.into_iter().collect();
         st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
         st.store(ctx, id);
+    }
+
+    /// Makes the lines of the message box that the cursor or the words picked are on a quote or
+    /// list items, or plain lines again (see `format::toggle_lead`).
+    fn lead_draft(&mut self, ctx: &egui::Context, chat: &str, lead: crate::format::Lead) {
+        let draft = self.drafts.entry(chat.to_string()).or_default();
+        let id = Id::new(("bidi_edit", "composer"));
+        let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        let len = draft.chars().count();
+        let (a, b) = st.cursor.char_range().map_or((len, len), |r| (r.primary.index.0.min(len), r.secondary.index.0.min(len)));
+        let (t, a, b) = crate::format::toggle_lead(draft, a, b, lead);
+        *draft = t;
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+        st.store(ctx, id);
+    }
+
+    /// Whether the words picked in the message box already look the way a button of the format
+    /// bar makes them.
+    fn format_on(&self, ctx: &egui::Context, chat: &str, f: Fmt) -> bool {
+        let Some(draft) = self.drafts.get(chat) else { return false };
+        let Some(r) = egui::TextEdit::load_state(ctx, Id::new(("bidi_edit", "composer"))).and_then(|s| s.cursor.char_range()) else { return false };
+        let [a, b] = r.sorted_cursors().map(|c| c.index.0);
+        match f {
+            Fmt::Mark(m) => {
+                let chars: Vec<char> = draft.chars().collect();
+                b <= chars.len() && marked_with(&chars, a, b, m)
+            }
+            Fmt::Lead(l) => crate::format::toggle_lead(draft, a, b, l).0.chars().count() < draft.chars().count(),
+        }
+    }
+
+    /// The bar of formatting buttons above the words picked in the message box (`at`), kept
+    /// inside `room`. Returns the button clicked. (Where the bar is stays in the temporary data
+    /// under `Id::new("format-bar")`, so the box can keep the keyboard when it's clicked.)
+    fn format_bar(&mut self, ctx: &egui::Context, chat: &str, at: Rect, room: Rect) -> Option<Fmt> {
+        const B: f32 = 30.0;
+        let pal = self.pal;
+        let size = vec2(FORMATS.len() as f32 * (B + 2.0) - 2.0 + 9.0 + 8.0, B + 8.0);
+        let x = (at.center().x - size.x / 2.0).clamp(room.left(), (room.right() - size.x).max(room.left()));
+        let y = (at.top().max(room.top()) - size.y - 6.0).max(4.0);
+        let on: Vec<bool> = FORMATS.iter().map(|(f, _)| self.format_on(ctx, chat, *f)).collect();
+        let mut hit = None;
+        egui::Area::new(Id::new("format-bar")).fixed_pos(pos2(x, y)).order(egui::Order::Foreground).show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.ctx().data_mut(|d| d.insert_temp(Id::new("format-bar"), r));
+            let p = ui.painter();
+            p.rect_filled(r.translate(vec2(0.0, 2.0)), 10.0, Color32::from_black_alpha(if pal.dark { 90 } else { 35 }));
+            p.rect_filled(r, 10.0, if pal.dark { theme::hex(0x233138) } else { Color32::WHITE });
+            let mut bx = r.left() + 4.0;
+            for (i, (f, tip)) in FORMATS.iter().enumerate() {
+                if matches!(f, Fmt::Lead(_)) && matches!(FORMATS[i - 1].0, Fmt::Mark(_)) {
+                    // between the marks and the line starts
+                    ui.painter().line_segment([pos2(bx + 3.5, r.top() + 10.0), pos2(bx + 3.5, r.bottom() - 10.0)], Stroke::new(1.0, pal.line));
+                    bx += 9.0;
+                }
+                let br = Rect::from_min_size(pos2(bx, r.top() + 4.0), vec2(B, B));
+                let resp = ui.interact(br, Id::new(("format-btn", i)), Sense::click()).on_hover_text(*tip);
+                if on[i] {
+                    ui.painter().rect_filled(br, 7.0, pal.accent.gamma_multiply(0.25));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(br, 7.0, pal.hover);
+                }
+                format_sign(ui.painter(), *f, br.center(), if on[i] { pal.accent } else { pal.text });
+                if resp.clicked() {
+                    hit = Some(*f);
+                }
+                bx += B + 2.0;
+            }
+        });
+        hit
     }
 
     /// Puts an emoji first in the recent ones (the panels show them on top).
@@ -11868,9 +12065,21 @@ mod tests {
     fn formatting_keys_wrap_and_unwrap() {
         let run = |s: &str, a: usize, b: usize, m: char| {
             let mut c: Vec<char> = s.chars().collect();
+            let r = super::wrap_marks(&mut c, a, b, &m.to_string());
+            (c.into_iter().collect::<String>(), r)
+        };
+        let marks = |s: &str, a: usize, b: usize, m: &str| {
+            let mut c: Vec<char> = s.chars().collect();
             let r = super::wrap_marks(&mut c, a, b, m);
             (c.into_iter().collect::<String>(), r)
         };
+        // a ``` block takes all the lines picked, and comes off again
+        assert_eq!(marks("one\ntwo", 0, 7, "```"), ("```one\ntwo```".into(), (3, 10)));
+        assert_eq!(marks("```one\ntwo```", 3, 10, "```"), ("one\ntwo".into(), (0, 7)));
+        assert_eq!(marks("```one\ntwo```", 0, 13, "```"), ("one\ntwo".into(), (0, 7)));
+        assert_eq!(marks("a b", 2, 3, "`"), ("a `b`".into(), (3, 4)));
+        assert!(super::marked_with(&"a `b`".chars().collect::<Vec<_>>(), 3, 4, "`"));
+        assert!(!super::marked_with(&"a `b`".chars().collect::<Vec<_>>(), 3, 4, "*"));
         // the picked word gets marks and stays picked; the same key takes them off
         assert_eq!(run("say hello now", 4, 9, '*'), ("say *hello* now".into(), (5, 10)));
         assert_eq!(run("say *hello* now", 5, 10, '*'), ("say hello now".into(), (4, 9)));

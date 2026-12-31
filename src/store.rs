@@ -300,8 +300,9 @@ impl Msg {
             Kind::Poll => "📊 Poll",
             _ => "",
         };
-        // the whole message, lines joined (long ones are cut where they're shown)
-        let mut text = crate::format::plain(&self.text.split_whitespace().collect::<Vec<_>>().join(" "));
+        // the whole message, lines joined (long ones are cut where they're shown); quotes and
+        // lists are seen by the lines they start
+        let mut text = crate::format::plain(&self.text).split_whitespace().collect::<Vec<_>>().join(" ");
         if let Some((i, _)) = text.char_indices().nth(400) {
             text.truncate(i);
             text.push('…');

@@ -5,15 +5,16 @@ use super::*;
 use egui::text::CCursorRange;
 use egui::vec2;
 
-/// Lays `text` out for a text box. (`lines` stays empty for one without right-to-left letters: egui
-/// does those by itself.)
-fn lay_box(p: &Painter, text: &str, font: &FontId, color: Color32, width: f32, multiline: bool, lines: &mut Vec<Line>) -> Arc<Galley> {
+/// Lays `text` out for a text box, in one look or in `looks` (which parts look how, all of it).
+/// (`lines` stays empty for one without right-to-left letters: egui does those by itself.)
+fn lay_box(p: &Painter, text: &str, font: &FontId, color: Color32, looks: Option<Vec<(Range<usize>, TextFormat)>>, width: f32, multiline: bool, lines: &mut Vec<Line>) -> Arc<Galley> {
     lines.clear();
     let fmt = TextFormat::simple(font.clone(), color);
+    let looks = looks.filter(|l| !l.is_empty()).unwrap_or_else(|| vec![(0..text.len(), fmt.clone())]);
     if has_rtl(text) {
         let width = if width.is_finite() && width > 1.0 { width } else { 0.0 };
-        let rows = rows(text, if multiline { width } else { 0.0 }, &|s| width_of(p, font, s));
-        if let Some((mut g, all)) = lay(p, text, &rows, &[(0..text.len(), fmt.clone())], width, multiline) {
+        let rows = rows(text, if multiline { width } else { 0.0 }, &|s| measured(p, text, &looks, s), &[]);
+        if let Some((mut g, all)) = lay(p, text, &rows, &looks, width, multiline) {
             // where egui thinks the cursor is at the end of a row is `size.x`
             for (row, line) in g.rows.iter_mut().zip(&all) {
                 let x = row.pos.x;
@@ -25,7 +26,8 @@ fn lay_box(p: &Painter, text: &str, font: &FontId, color: Color32, width: f32, m
             return Arc::new(g);
         }
     }
-    let mut job = LayoutJob::single_section(text.to_owned(), fmt);
+    let sections = looks.into_iter().map(|(r, f)| LayoutSection::new(ByteIndex(r.start)..ByteIndex(r.end), f)).collect();
+    let mut job = LayoutJob { text: text.to_owned(), sections, ..Default::default() };
     job.wrap.max_width = if multiline { width.max(1.0) } else { f32::INFINITY };
     job.keep_trailing_whitespace = true;
     p.layout_job(job)
@@ -163,6 +165,21 @@ pub fn text_edit(
     salt: &str,
     cfg: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
 ) -> (egui::Response, usize) {
+    text_edit_styled(ui, text, font, multiline, salt, None, cfg)
+}
+
+/// A [`text_edit`] whose text looks the way `looks` says (it gets the text and its color, and
+/// says which parts look how). While something is selected in it, where that starts on screen is
+/// kept as a temporary `Rect` under `Id::new(("bidi_edit", salt)).with("picked")`.
+pub fn text_edit_styled(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    font: FontId,
+    multiline: bool,
+    salt: &str,
+    looks: Option<&dyn Fn(&str, Color32) -> Vec<(Range<usize>, TextFormat)>>,
+    cfg: impl FnOnce(egui::TextEdit) -> egui::TextEdit,
+) -> (egui::Response, usize) {
     // global, so callers can find it (e.g. the composer checks focus before the ScrollArea)
     let id = egui::Id::new(("bidi_edit", salt));
     let focused = ui.memory(|m| m.has_focus(id));
@@ -216,7 +233,8 @@ pub fn text_edit(
     let out = {
         let mut lay = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, w: f32| {
             let color = ui.visuals().text_color();
-            lay_box(ui.painter(), buf.as_str(), &font, color, w, multiline, &mut lines)
+            let styled = looks.map(|f| f(buf.as_str(), color));
+            lay_box(ui.painter(), buf.as_str(), &font, color, styled, w, multiline, &mut lines)
         };
         let te = if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text) };
         cfg(te.id(id).font(font.clone()).layouter(&mut lay)).show(ui)
@@ -296,6 +314,26 @@ pub fn text_edit(
         st.cursor.set_char_range(range);
         st.store(ui.ctx(), id);
     }
+    // where what's selected starts (for a bar of buttons above it)
+    // (as it was when this frame began: a press on those buttons takes the keyboard from the box)
+    let picked = range.filter(|r| !r.is_empty() && looks.is_some() && focused).map(|r| {
+        let [a, b] = r.sorted_cursors();
+        let rects = if lines.is_empty() {
+            let (ra, rb) = (g.pos_from_cursor(a), g.pos_from_cursor(b));
+            if (ra.top() - rb.top()).abs() < 1.0 { vec![ra.union(rb)] } else { vec![Rect::from_min_max(ra.min, pos2(g.rect.right(), ra.bottom()))] }
+        } else {
+            marked(&g, &lines, a.index.0..b.index.0)
+        };
+        rects.into_iter().reduce(|x, y| if y.top() < x.top() - 0.5 { y } else if (y.top() - x.top()).abs() < 0.5 { x.union(y) } else { x }).unwrap_or(Rect::NOTHING).translate(out.galley_pos.to_vec2())
+    });
+    ui.data_mut(|d| match picked {
+        Some(r) => {
+            d.insert_temp(id.with("picked"), r);
+        }
+        None => {
+            d.remove::<Rect>(id.with("picked"));
+        }
+    });
     let Some(r) = range.filter(|_| own && !lines.is_empty() && ui.memory(|m| m.has_focus(id))) else { return (resp, height) };
 
     // what's selected goes behind the letters
@@ -459,7 +497,7 @@ mod tests {
             let mut got = None;
             let mut out = context().run_ui(Default::default(), |ui| {
                 let mut lines = vec![];
-                let g = lay_box(ui.painter(), &self.text, &crate::theme::font(15.0), Color32::WHITE, 300.0, self.multiline, &mut lines);
+                let g = lay_box(ui.painter(), &self.text, &crate::theme::font(15.0), Color32::WHITE, None, 300.0, self.multiline, &mut lines);
                 got = Some((g, lines));
             });
             out.textures_delta.clear();
@@ -689,7 +727,7 @@ mod tests {
             let n = text[..at].chars().count();
             let mut place = None;
             let mut out = context().run_ui(Default::default(), |ui| {
-                let g = lay_box(ui.painter(), text, &crate::theme::font(15.0), Color32::WHITE, 300.0, true, &mut vec![]);
+                let g = lay_box(ui.painter(), text, &crate::theme::font(15.0), Color32::WHITE, None, 300.0, true, &mut vec![]);
                 let (l, r, rtl) = span(&g.rows[0], &g.rows[0].glyphs[n]);
                 place = Some(pos2(if rtl { l + 1.0 } else { r - 1.0 }, g.rows[0].rect().center().y));
             });
